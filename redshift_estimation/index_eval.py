@@ -15,9 +15,6 @@ from .pack_hdf5 import _source_signature, prepare_packed
 from .packed_index import mapped_packet_index
 
 
-CASES = ("source-original", "packed-hdf5", "packed-indexed")
-
-
 def require_index(path, stream, count):
     table = mapped_packet_index(path, stream, count)
     if table is None:
@@ -63,14 +60,24 @@ def prepare_evaluation(args, folder, n, row_bytes):
     return setup_s
 
 
-def packed_batches(stack: ExitStack, dataset, pack, mode, decoder, batch_size):
-    """Use the production loader in both arms. Only the packet lookup changes."""
+def packed_batches(stack: ExitStack, dataset, pack, mode, decoder, batch_size, counters):
+    """Vary just the lookup or the read scheduler on the same pack."""
     from unittest.mock import patch
     from torch.utils.data import Subset
     from .pytorch import packed_loader
 
-    lookup = require_index if mode == "indexed" else lambda path, stream, count: None
+    lookup = (lambda path, stream, count: None) if mode == "hdf5" else require_index
     stack.enter_context(patch.object(packed_loader, "mapped_packet_index", lookup))
+    if mode != "adaptive":
+        stack.enter_context(patch.object(packed_loader, "_rotational_file", return_value=False))
+    else:
+        concurrent_read = packed_loader._read_concurrently
+
+        def count_dispatch(pool, runs, read_at):
+            counters["cold_dispatches"] += 1
+            return concurrent_read(pool, runs, read_at)
+
+        stack.enter_context(patch.object(packed_loader, "_read_concurrently", count_dispatch))
 
     def batches(order):
         return packed_loader.PackedCUDADataLoader(
@@ -91,7 +98,10 @@ def evaluate(args, folder, setup_s):
     from .training_input_bench import memory_check, run_child
     rounds = []
     reference = None
-    for order in (CASES, tuple(reversed(CASES))):
+    cases = (("source-original", "packed-indexed", "packed-adaptive") if args.compare_reads else
+             ("source-original", "packed-hdf5", "packed-indexed"))
+    candidate = cases[-1]
+    for order in (cases, tuple(reversed(cases))):
         print(f"Round {len(rounds)+1}: {' / '.join(order)}", flush=True)
         results = {}
         for case in order:
@@ -110,7 +120,7 @@ def evaluate(args, folder, setup_s):
     print("\nPASS identical batches, losses, update counts and final weights across both rounds.")
     print("Medians; train images/s and ms/update include input wait. Total includes validation.")
     print("case            state    total_s  train_img/s  ms/update  first_update_s  train_wait_s  cache_state")
-    for case in CASES:
+    for case in cases:
         for state in ("cold", "replay"):
             rows = [run[case][state] for run in rounds]
             verified = comparison(rounds, case, case, state) is not None
@@ -121,13 +131,13 @@ def evaluate(args, folder, setup_s):
                   f"{median(r['wait_s'] for r in rows):13.3f}  "
                   f"{'verified' if verified else 'unverified'}")
     for state in ("cold", "replay"):
-        for case in CASES[:-1]:
-            pair = comparison(rounds, case, "packed-indexed", state)
+        for case in cases[:-1]:
+            pair = comparison(rounds, case, candidate, state)
             if pair is None:
-                print(f"{state} {case} vs indexed: cache residency unverified")
+                print(f"{state} {case} vs {candidate}: cache residency unverified")
             else:
                 old, new = pair
-                print(f"{state} {case} -> packed-indexed: {old:.3f}s -> {new:.3f}s; "
+                print(f"{state} {case} -> {candidate}: {old:.3f}s -> {new:.3f}s; "
                       f"time saved {old-new:+.3f}s ({100*(old-new)/old:+.1f}%); {old/new:.2f}x")
                 if case == "source-original" and state == "cold":
-                    print(f"Measured pack/index setup + indexed cold median: {setup_s+new:.3f}s.")
+                    print(f"Measured pack/index setup + {candidate} cold median: {setup_s+new:.3f}s.")

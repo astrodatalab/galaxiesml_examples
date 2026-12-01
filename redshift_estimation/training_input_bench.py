@@ -252,9 +252,10 @@ def worker(args):
                                     shuffle=False, scaler=False, labels_encoding=False)
             if mode != "original":
                 stack.callback(ds.close)
+        counters = {"cold_dispatches": 0}
         if production_pack:
             from .index_eval import packed_batches
-            production_batches = packed_batches(stack, ds, path, mode, decoder, args.batch_size)
+            production_batches = packed_batches(stack, ds, path, mode, decoder, args.batch_size, counters)
 
         def batches(order):
             if production_pack:
@@ -313,7 +314,11 @@ def worker(args):
         for state in ("cold","replay"):
             model, optimizer = new_fit()
             initial_head = model.fc.weight.detach().clone()
+            if args.evict_whole_file and state == "cold":
+                with path.open("rb") as stream:
+                    os.posix_fadvise(stream.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
             resident, pages = cache_state(path, cache_rows, evict=state=="cold", indexed_pack=production_pack)
+            counters["cold_dispatches"] = 0
             if gpu:
                 torch.cuda.reset_peak_memory_stats()
             train, val = TimedBatches(train_ids), TimedBatches(val_ids)
@@ -341,10 +346,12 @@ def worker(args):
             if record["rss_mib"] > args.max_rss_mib:
                 raise RuntimeError("Worker exceeded the process RSS budget.")
             metrics[state] = record
+            dispatches = (f" cold_dispatches={counters['cold_dispatches']}"
+                          if mode == "adaptive" else "")
             print(f"{args.worker:16} {state:6} total={seconds:.3f}s train={train_s:.3f}s "
                   f"first_update={train.first_done:.3f}s wait={record['wait_s']:.3f}s "
                   f"read={storage/MIB:.1f}MiB RSSpeak={record['rss_mib']:.0f}MiB "
-                  f"GPUreserved={record['gpu_mib']:.0f}MiB resident={resident}/{pages}", flush=True)
+                  f"GPUreserved={record['gpu_mib']:.0f}MiB resident={resident}/{pages}{dispatches}", flush=True)
             del model, optimizer, initial_head
         # Untimed verification of the loader input, including GPU-decoded output.
         digest = sha256()
@@ -415,12 +422,17 @@ def main():
     parser.add_argument("--gpu-mib", type=int, default=8192)
     parser.add_argument("--device", choices=["cpu","cuda"], default="cuda")
     parser.add_argument("--evict-subset", action="store_true", help="request eviction of selected image pages")
+    parser.add_argument("--evict-whole-file", action="store_true",
+                        help="also evict the entire current input before cold trials; use on private copies")
     parser.add_argument("--compare-original", action="store_true",
                         help="compare the uploaded four-worker starting code with the current paths")
-    parser.add_argument("--compare-index", action="store_true",
-                        help="compare original raw and production packed CUDA loaders with and without the index")
+    comparisons = parser.add_mutually_exclusive_group()
+    comparisons.add_argument("--compare-index", action="store_true",
+                             help="compare raw against serial packed reads with and without the index")
+    comparisons.add_argument("--compare-reads", action="store_true",
+                             help="compare raw, serial indexed and adaptive indexed reads")
     parser.add_argument("--full-pack", action="store_true",
-                        help="use or prepare a persistent full pack for --compare-index (default: private compact pack)")
+                        help="use or prepare a persistent full pack for the packed comparisons")
     parser.add_argument("--cache-dir", type=Path, help="persistent --full-pack directory on the source HDD")
     parser.add_argument("--worker", help=argparse.SUPPRESS)
     parser.add_argument("--folder", type=Path, help=argparse.SUPPRESS)
@@ -434,12 +446,14 @@ def main():
     if not (2 <= args.batch_size <= 1024 and args.batch_size <= args.samples <= 65536
             and args.samples+args.batch_size <= n and args.max_rss_mib > 0 and args.gpu_mib > 0):
         parser.error("Check sample count, batch size, and memory limits against source length.")
-    check_limits(n, row_bytes, args.batch_size, args.loader_mib)
-    if args.compare_index and (args.compare_original or args.device != "cuda"):
-        parser.error("--compare-index requires CUDA and performs its own original-loader comparison.")
-    if (args.full_pack and not args.compare_index) or (args.cache_dir and not args.full_pack):
-        parser.error("--cache-dir requires --full-pack, and --full-pack requires --compare-index.")
-    if args.compare_original or args.compare_index:
+    compare_packed = args.compare_index or args.compare_reads
+    # The concurrent path holds at most four extra 4 MiB read buffers.
+    check_limits(n, row_bytes, args.batch_size, args.loader_mib - (16 if args.compare_reads else 0))
+    if compare_packed and (args.compare_original or args.device != "cuda"):
+        parser.error("Packed comparisons require CUDA and already include the original loader.")
+    if (args.full_pack and not compare_packed) or (args.cache_dir and not args.full_pack):
+        parser.error("--cache-dir requires --full-pack and a packed comparison.")
+    if args.compare_original or compare_packed:
         from importlib.util import find_spec
         if find_spec("redshift_estimation.original") is None:
             parser.error("This comparison needs the archive built with --original-dir.")
@@ -472,14 +486,14 @@ def main():
             # A short-lived process checks the GPU before reading scattered source rows.
             preflight = ("import torch; assert torch.cuda.is_available(), "
                          "'CUDA is unavailable. Use the training environment or --device cpu.'")
-            if args.compare_index:
+            if compare_packed:
                 preflight += ("; print('PyTorch', torch.__version__, 'CUDA', torch.version.cuda, "
                               "torch.cuda.get_device_name(0), flush=True)")
             subprocess.run([sys.executable, "-c", preflight], check=True)
         print(f"Source {args.file}\nPrivate same-filesystem scratch {folder}\n"
               f"Training {args.samples} rows, validation {args.batch_size}, batch {args.batch_size}, "
               f"device {args.device}. One pending batch in async modes.", flush=True)
-        if args.compare_index:
+        if compare_packed:
             from .index_eval import evaluate, prepare_evaluation
             print(f"h5py {h5py.__version__}, HDF5 {h5py.version.hdf5_version}. "
                   "Residency checks cover selected image pages in the Linux file cache.", flush=True)

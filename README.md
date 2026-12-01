@@ -63,6 +63,8 @@ The packer writes image files under `.galaxiesml-packed` beside each source. Kee
 
 Preparation also writes a small `.h5.idx` file beside each pack. The CUDA loader memory-maps this table to find compressed packets in sampler order. It uses 12 bytes per packed image plus a 72-byte header. Rerunning preparation or starting CUDA training adds the index to older packs from HDF5 metadata. Images are compressed only once. If an index is unavailable, the reader uses HDF5 chunk lookup. The loader prefetches one compressed batch and uses pinned host tensors for nonblocking transfers to CUDA.
 
+On a Linux block device reported as rotational, the indexed loader reads the first four runs of a scattered batch serially. If the reader thread incurred filesystem input, up to four workers read the remaining runs by file offset. Each worker holds at most 4 MiB of compressed data and copies packets into their original batch positions. Cached batches, dense reads and filesystems with unknown drive type use the serial path. This is automatic for both supported image sizes.
+
 **Use raw input.** Set `args.hdf5_input = "raw"` to bypass packing and stream directly from HDF5. CPU and native Windows runs also use the ordinary loader. If CUDA decoding or writing the pack is unavailable during automatic setup, the trainer can fall back to source reads. The following worker and warm-up settings apply to that raw path. The packed loader reads ahead by one batch.
 
 `prefetch_factor` is the number of batches queued **per worker**. At batch size 256, four workers with two batches each can queue about 160 MiB of 64×64 float32 images or 630 MiB at 127×127, plus labels and working buffers. In a container, check available shared memory with `df -h /dev/shm`. To select a process start method explicitly, set `args.multiprocessing_context = "forkserver"` inside the main guard. Omit both worker-only options when using `num_workers=0`.
@@ -135,17 +137,31 @@ python -u galaxies_hdd_train.pyz --file /path/to/training.hdf5 --evict-subset
 
 Use `--scratch-dir` for a writable directory on the source filesystem. To compare with a separate copy of the starting PyTorch implementation, pass `--original-dir` to the builder with the directory containing its `data_manage.py`, `hdf5_training.py` and `utils.py`, then pass `--compare-original` to the archive.
 
-For the original raw loader versus the current indexed loader, build the archive with `--original-dir` and run:
+To compare the original raw loader, serial indexed reads and the adaptive indexed loader, build the archive with `--original-dir` and run:
 
 ```bash
-python3 -u galaxies_hdd_train.pyz --evict-subset --compare-index --full-pack
+python3 -u galaxies_hdd_train.pyz --evict-subset --compare-reads --full-pack
 ```
 
-This evaluation runs two rounds in opposite order. The original four-worker loader, the production CUDA loader with HDF5 chunk lookup, and the same loader with the mapped index train and validate on the same rows. Both packed arms use the same pack. The report gives preparation time, cold and replay train-plus-validation times, seconds saved, and throughput. Cache checks cover selected image pages. Full packs persist on the source filesystem and can be reused. Use `--cache-dir` for an existing or writable full-pack directory. Omit `--full-pack` for a smaller trial that builds a temporary compact pack of the selected rows.
+Both rounds train and validate on the same rows, reversing the order of the three loaders. The report shows preparation time, cold and replay train-plus-validation times, and throughput. For the adaptive loader, `cold_dispatches` counts batches that used concurrent reads. Use `--compare-index` to isolate HDF5 chunk lookup versus the mapped index with serial reads. Full packs persist on the source filesystem. Use `--cache-dir` for an existing pack location, or omit `--full-pack` for a temporary compact pack.
+
+Check the selected-page residency before interpreting cold timings. On private benchmark copies, add `--evict-whole-file` if range eviction leaves image pages resident. This also requests eviction of unrelated pages in that input file from the OS cache.
 
 For a 127×127 file, start the probe with `--batch-size 64` to fit the default 384 MiB loader budget. The probe calculates its page ranges, disk and memory estimates from the input dimensions.
 
-**Aurora PyTorch ResNet18, sparse batches from a full 64×64 pack.** On Aurora's single Seagate SATA HDD (`/data`, ext4) and RTX A6000, the benchmark packed all 204,573 images in the 64×64 training file. Preparation took **190.540 s** including index setup. The persistent pack occupied **13,966.54 MiB** and its index **2.341 MiB**. Each timed pass sampled 2,048 training images and 256 held-out images from that file (batch size 256, eight Adam updates). The table gives medians from two rounds in opposite order, using PyTorch 2.3.1, CUDA 12.1, h5py 3.11.0 and HDF5 1.14.2.
+**Local G: HDD and RTX 3090, adaptive indexed reads.** This ResNet18 comparison used the full 204,573-row 64×64 pack, eight shuffled training batches and one validation batch (256 images each). The source and pack were on an ext4 virtual disk backed by the local WD20EZRZ HDD. The software was Ubuntu WSL2, PyTorch 2.5.1, CUDA 12.1, h5py 3.16 and HDF5 2.0. Cold times are medians from two rounds run in opposite order, excluding one-time pack creation.
+
+| Loader | Cold train + validation | First cold update | Cold training input wait |
+| --- | ---: | ---: | ---: |
+| Original four-worker raw HDF5 | 17.463 s | 7.197 s | 13.699 s |
+| Indexed LZ4, serial reads | 19.415 s | 2.276 s | 15.959 s |
+| Indexed LZ4, adaptive reads | **12.361 s** | **1.565 s** | **9.352 s** |
+
+Adaptive reads cut cold wall time **29.2% versus raw** and **36.3% versus serial indexed reads**. Every cold trial started with zero selected pages resident. Windows physical-disk counters recorded approximately 195.5 MiB from G: for raw and 166.8 MiB for either packed path, with zero on replay. The adaptive loader dispatched concurrent reads for all nine cold batches and zero replay batches in each round. Batches, losses, update counts and final weights matched.
+
+In a separate warm check, each loader replayed the selected batches eight times on the same local desktop. Median training plus validation took **1.888 s** with the original four-worker raw loader, **0.882 s** with the indexed loader from commit `0d36062`, and **0.746 s** with adaptive reads. Median input wait across the eight training steps was **78.5 ms** for the previous indexed loader and **77.7 ms** for adaptive reads. Both packed paths read zero bytes from storage on replay. Desktop GPU timings varied across passes. Aurora's RTX A6000 measurements below cover the serial packed loader.
+
+**Aurora PyTorch ResNet18, sparse batches from a full 64×64 pack, serial packed reads.** On Aurora's single Seagate SATA HDD (`/data`, ext4) and RTX A6000, the benchmark packed all 204,573 images in the 64×64 training file. Preparation took **190.540 s** including index setup. The persistent pack occupied **13,966.54 MiB** and its index **2.341 MiB**. Each timed pass sampled 2,048 training images and 256 held-out images from that file (batch size 256, eight Adam updates). The table gives medians from two rounds in opposite order, using PyTorch 2.3.1, CUDA 12.1, h5py 3.11.0 and HDF5 1.14.2.
 
 | Input path | Cold train + validation | Cached replay | Cold first update | Training images/s, cold / replay |
 | --- | ---: | ---: | ---: | ---: |

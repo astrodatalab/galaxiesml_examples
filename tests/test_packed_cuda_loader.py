@@ -1,3 +1,4 @@
+import os
 import threading
 import unittest
 from pathlib import Path
@@ -158,6 +159,43 @@ class PackedLoaderTests(unittest.TestCase):
         self.pack(rows=[4, 10])
         with self.assertRaisesRegex(ValueError, "row"):
             list(self.loader(Subset(self.dataset, [0, 1])))
+
+    @unittest.skipUnless(hasattr(os, "pread"), "positioned reads require POSIX")
+    def test_only_cold_scattered_reads_use_the_pool_and_keep_duplicate_rows(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from redshift_estimation.pytorch import packed_loader
+
+        self.pack()
+        # Odd rows leave gaps between physical chunks even though the pack
+        # contains contiguous runs. Include a duplicate in the sampler trace.
+        rows = [11, 3, 1, 5, 9, 7, 3]
+        with self.packed.open("rb", buffering=0) as stream, h5py.File(stream) as packed:
+            images = packed["image"]
+            expected = [images.id.read_direct_chunk((row, 0, 0, 0))[1] for row in rows]
+            for blocks, expect_parallel in [([0, 0], False), ([0, 1], True)]:
+                with self.subTest(cold=expect_parallel), ThreadPoolExecutor(4) as pool:
+                    with patch.object(packed_loader, "_input_blocks", side_effect=blocks), \
+                         patch.object(os, "pread", wraps=os.pread) as pread:
+                        data, bounds = packed_loader._read_packets(images, stream, rows, read_pool=pool)
+                    actual = [bytes(data.numpy()[lo:hi]) for lo, hi in zip(bounds[:-1], bounds[1:])]
+                    self.assertEqual(actual, expected)
+                    self.assertEqual(pread.called, expect_parallel)
+
+    @unittest.skipUnless(hasattr(os, "pread"), "positioned reads require POSIX")
+    def test_contiguous_packets_stay_serial_even_across_read_size_boundaries(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from redshift_estimation.pytorch import packed_loader
+
+        self.pack()
+        with self.packed.open("rb", buffering=0) as stream, h5py.File(stream) as packed:
+            images = packed["image"]
+            rows = list(range(len(images)))
+            expected = [images.id.read_direct_chunk((r, 0, 0, 0))[1] for r in rows]
+            with ThreadPoolExecutor(4) as pool, patch.object(packed_loader, "_READ_BYTES", 1), \
+                 patch.object(packed_loader, "_input_blocks", side_effect=AssertionError("dense read")):
+                data, bounds = packed_loader._read_packets(images, stream, rows, read_pool=pool)
+            self.assertEqual([bytes(data.numpy()[lo:hi]) for lo, hi in zip(bounds[:-1], bounds[1:])],
+                             expected)
 
     def test_nonscalar_label_rows_are_rejected(self):
         self.pack()

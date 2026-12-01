@@ -1,8 +1,11 @@
 """Stream packed HDF5 image chunks to the training process's CUDA decoder."""
 
-from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor
+from collections import defaultdict, deque
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import ExitStack
+import os
+from pathlib import Path
+import sys
 
 import h5py
 import numpy as np
@@ -73,35 +76,25 @@ def _hdf5_location(images, row):
     return info.byte_offset, info.size
 
 
-def _read_packets(images, stream, rows, packet_index=None):
-    header = chunk_header(images.shape[1:])
-    minimum, maximum = chunk_size_bounds(images.shape[1:])
-    # Look up each chunk once, including when a Subset samples a row repeatedly.
-    positions = defaultdict(list)
-    for index, row in enumerate(rows):
-        positions[int(row)].append(index)
-    sizes = np.empty(len(rows), dtype=np.int64)
-    chunks = []
-    if packet_index is None:
-        locations = (_hdf5_location(images, row) for row in positions)
-    else:
-        unique_rows = np.fromiter(positions, dtype=np.intp, count=len(positions))
-        locations = packet_index[unique_rows].tolist()
-    for (row, destinations), (offset, size) in zip(positions.items(), locations):
-        if not minimum <= size <= maximum:
-            raise ValueError(f"Unexpected packed image chunk at row {row}")
-        chunks.append((offset, size, destinations))
-        sizes[destinations] = size
-    total = int(sizes.sum())
-    if total > np.iinfo(np.int32).max:
-        raise ValueError("Packed batch exceeds the decoder's 32-bit offsets. Reduce batch_size.")
-    bounds = np.empty(len(rows) + 1, dtype=np.int32)
-    bounds[0] = 0
-    np.cumsum(sizes, out=bounds[1:])
-    data = np.empty(total, dtype=np.uint8)
-    dest = memoryview(data)
+def _rotational_file(stream):
+    if not sys.platform.startswith("linux"):
+        return False
+    device = os.fstat(stream.fileno()).st_dev
+    try:
+        disk = (Path("/sys/dev/block") / f"{os.major(device)}:{os.minor(device)}").resolve(strict=True)
+        if (disk / "partition").exists():
+            disk = disk.parent
+        return (disk / "queue/rotational").read_text().strip() == "1"
+    except (OSError, RuntimeError):
+        return False
 
-    chunks.sort()
+
+def _input_blocks():
+    import resource
+    return resource.getrusage(resource.RUSAGE_THREAD).ru_inblock
+
+
+def _packet_runs(chunks):
     first = 0
     while first < len(chunks):
         start, size, _ = chunks[first]
@@ -113,8 +106,60 @@ def _read_packets(images, stream, rows, packet_index=None):
                 break
             end += size
             stop += 1
-        stream.seek(start)
-        block = memoryview(stream.read(end - start))
+        yield start, end, first, stop
+        first = stop
+
+
+def _read_concurrently(pool, remaining, read_at):
+    def drain():
+        while True:
+            try:
+                run = remaining.popleft()
+            except IndexError:
+                return
+            read_at(run)
+
+    # Each worker holds one block and writes disjoint sampler slots. Keep
+    # exceptions and the number of futures bounded as well as payload bytes.
+    tasks = [pool.submit(drain) for _ in range(min(4, len(remaining)))]
+    wait(tasks)
+    for task in tasks:
+        task.result()
+
+
+def _read_packets(images, stream, rows, packet_index=None, read_pool=None):
+    header = chunk_header(images.shape[1:])
+    minimum, maximum = chunk_size_bounds(images.shape[1:])
+    # Look up each chunk once, including when a Subset samples a row repeatedly.
+    positions = defaultdict(list)
+    for index, row in enumerate(rows):
+        positions[int(row)].append(index)
+    sizes = np.empty(len(rows), dtype=np.int64)
+    chunks = []
+    unique_bytes = 0
+    if packet_index is None:
+        locations = (_hdf5_location(images, row) for row in positions)
+    else:
+        unique_rows = np.fromiter(positions, dtype=np.intp, count=len(positions))
+        locations = packet_index[unique_rows].tolist()
+    for (row, destinations), (offset, size) in zip(positions.items(), locations):
+        if not minimum <= size <= maximum:
+            raise ValueError(f"Unexpected packed image chunk at row {row}")
+        chunks.append((offset, size, destinations))
+        unique_bytes += size
+        sizes[destinations] = size
+    total = int(sizes.sum())
+    if total > np.iinfo(np.int32).max:
+        raise ValueError("Packed batch exceeds the decoder's 32-bit offsets. Reduce batch_size.")
+    bounds = np.empty(len(rows) + 1, dtype=np.int32)
+    bounds[0] = 0
+    np.cumsum(sizes, out=bounds[1:])
+    data = np.empty(total, dtype=np.uint8)
+    dest = memoryview(data)
+
+    def scatter(run, block):
+        start, end, first, stop = run
+        block = memoryview(block)
         if len(block) != end - start:
             raise OSError("Short read from the packed HDF5 image file")
         for offset, size, destinations in chunks[first:stop]:
@@ -123,7 +168,31 @@ def _read_packets(images, stream, rows, packet_index=None):
                 raise ValueError("Unexpected bitshuffle header in packed image")
             for index in destinations:
                 dest[bounds[index]:bounds[index + 1]] = packet
-        first = stop
+
+    def read_at(run):
+        start, end, _, _ = run
+        scatter(run, os.pread(stream.fileno(), end - start, start))
+
+    chunks.sort()
+    # A dense batch can span several capped reads. Leave it to sequential
+    # readahead unless the gaps add more than 25% to the packet span.
+    sparse = (len(chunks) >= 6 and
+              chunks[-1][0] + chunks[-1][1] - chunks[0][0] > unique_bytes * 1.25)
+    runs = _packet_runs(chunks)
+    before = _input_blocks() if read_pool is not None and sparse else None
+    for ordinal, run in enumerate(runs, start=1):
+        start, end, _, _ = run
+        stream.seek(start)
+        scatter(run, stream.read(end - start))
+        # On a rotational volume, sample this batch's first four reads. A
+        # cache hit needs no pool dispatch. Recheck on every new batch.
+        if ordinal == 4 and before is not None and _input_blocks() > before:
+            remaining = deque(runs)
+            if len(remaining) >= 2:
+                _read_concurrently(read_pool, remaining, read_at)
+            elif remaining:
+                read_at(remaining[0])
+            break
     return torch.from_numpy(data), torch.from_numpy(bounds)
 
 
@@ -182,6 +251,9 @@ class PackedCUDADataLoader(DataLoader):
             packed = stack.enter_context(h5py.File(stream, "r"))
             images = packed["image"]
             packet_index = mapped_packet_index(self.packed_path, stream, len(images))
+            read_pool = None
+            if packet_index is not None and _rotational_file(stream):
+                read_pool = stack.enter_context(ThreadPoolExecutor(max_workers=4))
             row_map = _RowMap(packed)
             labels = self.base._cached_labels
             if labels is None:
@@ -193,7 +265,7 @@ class PackedCUDADataLoader(DataLoader):
 
             def read(indices):
                 rows = _physical_rows(self.dataset, indices)
-                payload, bounds = _read_packets(images, stream, row_map.locate(rows), packet_index)
+                payload, bounds = _read_packets(images, stream, row_map.locate(rows), packet_index, read_pool)
                 if isinstance(labels, np.ndarray):
                     values = labels[rows]
                 else:
