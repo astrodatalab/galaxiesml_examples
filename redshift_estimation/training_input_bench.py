@@ -447,8 +447,8 @@ def main():
             and args.samples+args.batch_size <= n and args.max_rss_mib > 0 and args.gpu_mib > 0):
         parser.error("Check sample count, batch size, and memory limits against source length.")
     compare_packed = args.compare_index or args.compare_reads
-    # The concurrent path holds at most four extra 4 MiB read buffers.
-    check_limits(n, row_bytes, args.batch_size, args.loader_mib - (16 if args.compare_reads else 0))
+    # The concurrent path holds at most eight extra 4 MiB read buffers.
+    check_limits(n, row_bytes, args.batch_size, args.loader_mib - (32 if args.compare_reads else 0))
     if compare_packed and (args.compare_original or args.device != "cuda"):
         parser.error("Packed comparisons require CUDA and already include the original loader.")
     if (args.full_pack and not compare_packed) or (args.cache_dir and not args.full_pack):

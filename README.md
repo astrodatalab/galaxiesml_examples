@@ -63,7 +63,9 @@ The packer writes image files under `.galaxiesml-packed` beside each source. Kee
 
 Preparation also writes a small `.h5.idx` file beside each pack. The CUDA loader memory-maps this table to find compressed packets in sampler order. It uses 12 bytes per packed image plus a 72-byte header. Rerunning preparation or starting CUDA training adds the index to older packs from HDF5 metadata. Images are compressed only once. If an index is unavailable, the reader uses HDF5 chunk lookup. The loader prefetches one compressed batch and uses pinned host tensors for nonblocking transfers to CUDA.
 
-On a Linux block device reported as rotational, the indexed loader reads the first four runs of a scattered batch serially. If the reader thread incurred filesystem input, up to four workers read the remaining runs by file offset. Each worker holds at most 4 MiB of compressed data and copies packets into their original batch positions. Cached batches, dense reads and filesystems with unknown drive type use the serial path. This is automatic for both supported image sizes.
+On a Linux block device reported as rotational, the indexed loader reads the first four runs of a scattered batch serially. If those reads reach storage, up to eight workers read the remaining runs by file offset. Each worker holds at most 4 MiB of compressed data and copies packets into their original batch positions. Cached batches, dense reads and filesystems with unknown drive type use the serial path. This is automatic for both supported image sizes.
+
+Set `args.packed_decode_overlap = True` to decode one batch ahead while the GPU trains on the current batch. Training and validation reuse one CUDA stream across epochs. This is optional and uses additional GPU memory. On Aurora, a separate warm 64×64 test took 0.209 s for training plus validation with overlap enabled and 0.223 s with it disabled. Both matched the original training results across 24 updates, and PyTorch reserved 38 MiB more GPU memory with overlap.
 
 **Use raw input.** Set `args.hdf5_input = "raw"` to bypass packing and stream directly from HDF5. CPU and native Windows runs also use the ordinary loader. If CUDA decoding or writing the pack is unavailable during automatic setup, the trainer can fall back to source reads. The following worker and warm-up settings apply to that raw path. The packed loader reads ahead by one batch.
 
@@ -83,6 +85,45 @@ Run the loader check from a checkout using the framework environment you train i
 
 ```bash
 python -m redshift_estimation.benchmark_hdd --file /path/to/training.hdf5
+```
+
+### Full training runs
+
+**PyTorch ResNet18.** Use a Linux CUDA environment with PyTorch, torchvision, h5py, NumPy, scikit-learn, tqdm, MLflow and hdf5plugin. The SQLite tracking example was tested with MLflow 2.22.2 and SQLAlchemy 2.0.43. Set the paths to the original split files and choose their native size (64 or 127).
+
+```bash
+export IMAGE_SIZE=64
+export TRAIN_H5=/path/to/5x64x64_training_with_morphology.hdf5
+export VAL_H5=/path/to/5x64x64_validation_with_morphology.hdf5
+```
+
+Save this as `train_full.py` in the repository root and run `python train_full.py`. It trains on all training rows and validates on the full validation split after each epoch. The first run prepares any missing packs.
+
+```python
+import os
+from types import SimpleNamespace
+
+from redshift_estimation.pytorch.hdf5_training import train
+
+if __name__ == "__main__":
+    args = SimpleNamespace(
+        train_path=os.environ["TRAIN_H5"], validation_path=os.environ["VAL_H5"],
+        dataset=1, image_size=int(os.environ["IMAGE_SIZE"]), data_fraction=1.0, device="cuda",
+        epochs=int(os.environ.get("EPOCHS", "200")), batch_size=256, lr=1e-4,
+        scheduler=False, early_stopping=False, save_frequency=10, checkpoint=None,
+        run_name="galaxies-resnet18", model_description="Five-band ResNet18",
+        nested=False, transfer_learn=False, lora_flag=False,
+        activation="relu", dropout_rate=0.0, hidden_dims=[],
+    )
+    tracking = os.environ.get("MLFLOW_TRACKING_URI", "sqlite:///galaxies-runs.db")
+    best = train(args, mlflow_uri=tracking)
+    print(f"Best smoothed validation loss: {best:.6f}")
+```
+
+**Keras CNN.** In the repository's TensorFlow environment, point the existing trainer at the directory containing the original training, validation and testing splits.
+
+```bash
+python redshift_estimation/train_cnn_v3.py --data-dir /path/to/split-files --image_size 64 --epochs 200
 ```
 
 ### Reproducing the training comparisons
@@ -140,34 +181,33 @@ The Keras baseline is the original HDF5 generator from upstream `main` at `c3b63
 
 | System and model | Cold baseline | Cold current | Warm baseline | Warm current |
 | --- | ---: | ---: | ---: | ---: |
-| Aurora, Seagate HDD + RTX A6000, Keras CNN | 4.931 s | **3.981 s (19.3% less time)** | 0.556 s | **0.493 s (11.3% less time)** |
-| Aurora, Seagate HDD + RTX A6000, PyTorch ResNet18 | 11.684 s | **7.554 s (35.3% less time)** | 0.809 s | **0.228 s (71.8% less time)** |
-| Local G: WD20EZRZ HDD + RTX 3090, PyTorch ResNet18 | 17.463 s | **12.361 s (29.2% less time)** | 1.888 s | **0.746 s (60.5% less time)** |
+| Aurora, Seagate HDD + RTX A6000, Keras CNN | 3.930 s | **3.875 s** | 0.515 s | **0.449 s** |
+| Aurora, Seagate HDD + RTX A6000, PyTorch ResNet18 | 11.454 s | **6.427 s** | 0.777 s | **0.226 s** |
 
 **Aurora PyTorch training metrics.** One step updates 256 images. Rates and step times include waiting for input and exclude validation.
 
 | Metric | Original four-worker loader | Current adaptive indexed loader |
 | --- | ---: | ---: |
-| First cold update | 4.774 s | **0.860 s** |
-| Cold training images/s | 217 | **304** |
-| Warm training images/s | 3,962 | **9,790** |
-| Cold ms/update | 1,181.6 | **842.2** |
-| Warm ms/update | 64.6 | **26.1** |
+| First cold update | 4.776 s | **0.759 s** |
+| Cold training images/s | 222 | **359** |
+| Warm training images/s | 4,080 | **9,832** |
+| Cold ms/update | 1,155.4 | **713.3** |
+| Warm ms/update | 63.2 | **26.0** |
 
-The PyTorch cold timings are medians of two rounds in opposite order with zero selected image pages resident. Aurora's warm timings use the immediate replays from those rounds. The local warm timings use a separate matched eight-replay check on the same HDD-backed ext4 volume under WSL2. The two machines used PyTorch 2.3.1 and 2.5.1 respectively. Keras used TensorFlow 2.11 and its cold timing includes first-fit overhead.
+Aurora ran PyTorch 2.3.1 with eager ResNet18. The medians cover two rounds in opposite order, each starting with zero selected image pages resident and followed by a cached replay. Keras used its deterministic TensorFlow 2.11 graph. Its cold timing includes first-fit overhead and its warm figure is the median of the next two passes.
 
-Cold reads on Aurora fell from 418.3 to 189.9 MiB for Keras and from approximately 189 to 166 MiB for PyTorch. Aurora took 190.54 s for the one-time full PyTorch pack and index build, and 0.004 s to reopen them for the measured run. Each framework matched its baseline's losses and final weights in these tests. Full shuffled epoch timing remains unmeasured.
+Cold reads on Aurora fell from 201.6 to 187.4 MiB for Keras and from 188.9 to 166.0 MiB for PyTorch. The PyTorch times exclude the one-time full pack and index build, which previously took 190.54 s for the 64×64 training split. Reopening them took 0.004 s. Each framework matched its baseline's losses and final weights in these tests. Full shuffled epoch timing remains unmeasured.
 
 ### PyTorch CUDA training options
 
-The image trainer supports two FP32 configurations worth timing separately on Linux.
+The image trainer uses eager PyTorch by default. The following settings are available for FP32 experiments on Linux.
 
 | Configuration on the argument object passed to `train` | What it changes |
 | --- | --- |
 | `args.compile_model = True` | Compiles the model in place with PyTorch's default compiler. The first pass pays compilation overhead. Validation or a different batch shape can trigger another compilation. |
 | `args.channels_last = True`, `args.fused_adam = True`, `args.cudnn_benchmark = True` | Uses channels-last memory for images and convolution weights, PyTorch's fused Adam optimizer, and cuDNN algorithm selection. Input tensors still have logical shape `(N, 5, H, W)`. Each setting is independently selectable. |
 
-All four options default to `False`. On an RTX 3090 with PyTorch 2.5.1 under Ubuntu WSL2, each configuration improved median warm training throughput by about 5% on 64×64 images. The first compiled pass took about 39 seconds, compared with 5 seconds for eager execution. Measure setup and steady-state time separately, and compare validation metrics on your actual training run. Different FP32 kernels can round differently. [PyTorch memory formats](https://docs.pytorch.org/tutorials/intermediate/memory_format_tutorial.html)
+All four options default to `False`. With a prepared pack on Aurora, PyTorch compilation took 25.162 s for the first training and validation pass, including first-use compilation, and 0.218 s on warm replay. The matched eager run took 7.509 s and 0.212 s. Compiled losses and model state exceeded the benchmark tolerances across all three epochs. [PyTorch memory formats](https://docs.pytorch.org/tutorials/intermediate/memory_format_tutorial.html)
 
 # Examples
 - Redshift estimation - example of redshift estimation using photometry with a fully connected neural network and with images using a convolutional neural network (CNN)

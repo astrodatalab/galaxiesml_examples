@@ -120,6 +120,7 @@ def _packed_cuda_loaders(args, datasets):
     from ..pack_hdf5 import prepare_packed, supports_packing
     from .packed_loader import PackedCUDADataLoader
 
+    decode_stream = None
     for split, dataset in enumerate(datasets):
         base = dataset.dataset if isinstance(dataset, torch.utils.data.Subset) else dataset
         if not len(dataset) or not supports_packing(base.src):
@@ -143,8 +144,11 @@ def _packed_cuda_loaders(args, datasets):
             warnings.warn(f"Could not prepare {base.src}; reading source HDF5: {error}",
                           RuntimeWarning, stacklevel=2)
             continue
+        if decode_stream is None and getattr(args, "packed_decode_overlap", False):
+            # Reuse CUDA allocations on one stream across splits and epochs.
+            decode_stream = torch.cuda.Stream(device=decoder.device)
         loaders[split] = PackedCUDADataLoader(dataset, packed, decoder, shuffle=(split == 0),
-                                              batch_size=args.batch_size)
+                                              batch_size=args.batch_size, decode_stream=decode_stream)
     return loaders
 
 

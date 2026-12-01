@@ -47,15 +47,21 @@ requires_cuda_packing = pytest.mark.skipif(
 
 @requires_cuda_packing
 @pytest.mark.parametrize("size", [64, 127])
-def test_training_default_packs_reuses_and_matches_raw_updates(tmp_path, size):
+@pytest.mark.parametrize("overlap", [False, True])
+def test_training_packs_reuses_and_matches_raw_updates(tmp_path, size, overlap):
     from redshift_estimation.pytorch.packed_loader import PackedCUDADataLoader
 
     args = make_args(tmp_path, size)
+    if overlap:
+        args.packed_decode_overlap = True
     def run():
         training.set_seed(194)
         model = torch.nn.Sequential(torch.nn.AdaptiveAvgPool2d(1), torch.nn.Flatten(),
                                     torch.nn.Linear(5, 1)).to(args.device)
         train, val = training.get_dataloaders(args)
+        if isinstance(train, PackedCUDADataLoader):
+            assert train.decode_stream is val.decode_stream
+            assert (train.decode_stream is not None) == overlap
         optimizer = torch.optim.Adam(model.parameters(), lr=1e-4)
         history = []
         for epoch in range(2):
@@ -76,6 +82,32 @@ def test_training_default_packs_reuses_and_matches_raw_updates(tmp_path, size):
     assert raw_losses == packed_losses
     for name in raw_weights:
         assert torch.equal(packed_weights[name], raw_weights[name])
+
+
+@requires_cuda_packing
+def test_overlapping_decode_propagates_errors_before_yielding_the_batch(tmp_path):
+    args = make_args(tmp_path)
+    args.packed_decode_overlap = True
+    _, val = training.get_dataloaders(args)
+    decoder = val.decoder
+    streams = []
+
+    def fail_second_batch(batch):
+        streams.append(torch.cuda.current_stream(decoder.device))
+        if len(streams) == 2:
+            raise ValueError("invalid packed batch")
+        return decoder(batch)
+
+    val.decoder = fail_second_batch
+    epoch = iter(val)
+    with torch.cuda.stream(torch.cuda.Stream(device=decoder.device)):
+        images, labels = next(epoch)
+        assert images.is_cuda and labels.is_pinned()
+        with pytest.raises(ValueError, match="invalid packed batch"):
+            next(epoch)
+    assert streams == [val.decode_stream] * 2
+    with h5py.File(val.packed_path, "r+") as pack:
+        assert len(pack["image"]) == len(val.dataset)
 
 
 @requires_cuda_packing

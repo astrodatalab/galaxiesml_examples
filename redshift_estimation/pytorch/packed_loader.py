@@ -18,6 +18,7 @@ from ..packed_index import mapped_packet_index
 
 
 _READ_BYTES = 4 * 1024**2
+_READ_DEPTH = 8
 _MAP_CACHE_BYTES = 8 * 1024**2
 
 
@@ -121,7 +122,7 @@ def _read_concurrently(pool, remaining, read_at):
 
     # Each worker holds one block and writes disjoint sampler slots. Keep
     # exceptions and the number of futures bounded as well as payload bytes.
-    tasks = [pool.submit(drain) for _ in range(min(4, len(remaining)))]
+    tasks = [pool.submit(drain) for _ in range(min(_READ_DEPTH, len(remaining)))]
     wait(tasks)
     for task in tasks:
         task.result()
@@ -214,10 +215,45 @@ class _PackedEpoch:
         self.batches.close()
 
 
-class PackedCUDADataLoader(DataLoader):
-    """Prefetch one batch of compressed rows and decode it on the caller's CUDA stream."""
+def _overlap_decode(source, stream):
+    """Decode one batch ahead and keep its allocations alive on the training stream."""
+    end = object()
 
-    def __init__(self, dataset, packed_path, decoder, *, shuffle, batch_size):
+    def decode(previous_use):
+        with torch.cuda.device(stream.device), torch.cuda.stream(stream):
+            # While the caller trains on N, decode N+1 once N-1 has finished.
+            if previous_use is not None:
+                previous_use.synchronize()
+            batch = next(source, end)
+            if batch is end:
+                return end
+            return batch, stream.record_event()
+
+    with ExitStack() as stack:
+        stack.callback(source.close)
+        stack.callback(stream.synchronize)
+        pool = stack.enter_context(ThreadPoolExecutor(max_workers=1))
+        previous_use = None
+        pending = pool.submit(decode, previous_use)
+        while True:
+            item = pending.result()
+            if item is end:
+                return
+            batch, ready = item
+            consumer = torch.cuda.current_stream(stream.device)
+            consumer.wait_event(ready)
+            # Pixels are CUDA allocations. The labels stay in pinned host memory.
+            batch[0].record_stream(consumer)
+            pending = pool.submit(decode, previous_use)
+            yield batch
+            previous_use = consumer.record_event()
+            del batch, item
+
+
+class PackedCUDADataLoader(DataLoader):
+    """Prefetch compressed rows and optionally overlap CUDA decode with training."""
+
+    def __init__(self, dataset, packed_path, decoder, *, shuffle, batch_size, decode_stream=None):
         # RandomSampler rejects zero-length splits. A sequential sampler is empty too.
         super().__init__(dataset, shuffle=shuffle and len(dataset) > 0,
                          batch_size=batch_size, num_workers=0, pin_memory=True)
@@ -231,13 +267,17 @@ class PackedCUDADataLoader(DataLoader):
         self.base = base
         self.packed_path = packed_path
         self.decoder = decoder
+        self.decode_stream = decode_stream
 
     def __iter__(self):
         # PyTorch consumes its usual worker seed at iter(loader) and its sampler
         # seed at the first next(). No original image data is fetched here.
         indices = DataLoader(range(len(self.dataset)), batch_sampler=self.batch_sampler,
                              collate_fn=list, generator=self.generator)
-        return _PackedEpoch(self._batches(iter(indices)), len(self))
+        batches = self._batches(iter(indices))
+        if self.decode_stream is not None:
+            batches = _overlap_decode(batches, self.decode_stream)
+        return _PackedEpoch(batches, len(self))
 
     def _batches(self, batches):
         first = next(batches, None)
@@ -253,7 +293,7 @@ class PackedCUDADataLoader(DataLoader):
             packet_index = mapped_packet_index(self.packed_path, stream, len(images))
             read_pool = None
             if packet_index is not None and _rotational_file(stream):
-                read_pool = stack.enter_context(ThreadPoolExecutor(max_workers=4))
+                read_pool = stack.enter_context(ThreadPoolExecutor(max_workers=_READ_DEPTH))
             row_map = _RowMap(packed)
             labels = self.base._cached_labels
             if labels is None:
