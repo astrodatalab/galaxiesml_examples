@@ -3,7 +3,6 @@
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
-import struct
 
 import h5py
 import numpy as np
@@ -11,10 +10,9 @@ import torch
 from torch.utils.data import DataLoader, Subset
 
 from .data_manage import HDF5ImageGenerator, _read_rows
+from ..bitshuffle_layout import chunk_header, chunk_size_bounds
 
 
-_ROW_BYTES = 5 * 64 * 64 * 4
-_HEADER = struct.pack(">QI", _ROW_BYTES, 8192)
 _READ_BYTES = 4 * 1024**2
 _MAP_CACHE_BYTES = 8 * 1024**2
 
@@ -68,6 +66,8 @@ class _RowMap:
 
 
 def _read_packets(images, stream, rows):
+    header = chunk_header(images.shape[1:])
+    minimum, maximum = chunk_size_bounds(images.shape[1:])
     # Look up each chunk once, including when a Subset samples a row repeatedly.
     positions = defaultdict(list)
     for index, row in enumerate(rows):
@@ -76,7 +76,7 @@ def _read_packets(images, stream, rows):
     chunks = []
     for row, destinations in positions.items():
         info = images.id.get_chunk_info_by_coord((row, 0, 0, 0))
-        if info.filter_mask or info.byte_offset is None or not 16 <= info.size <= 2 * _ROW_BYTES:
+        if info.filter_mask or info.byte_offset is None or not minimum <= info.size <= maximum:
             raise ValueError(f"Unexpected packed image chunk at row {row}")
         chunks.append((info.byte_offset, info.size, destinations))
         sizes[destinations] = info.size
@@ -107,7 +107,7 @@ def _read_packets(images, stream, rows):
             raise OSError("Short read from the packed HDF5 image file")
         for offset, size, destinations in chunks[first:stop]:
             packet = block[offset - start:offset - start + size]
-            if packet[:len(_HEADER)] != _HEADER:
+            if packet[:len(header)] != header:
                 raise ValueError("Unexpected bitshuffle header in packed image")
             for index in destinations:
                 dest[bounds[index]:bounds[index + 1]] = packet

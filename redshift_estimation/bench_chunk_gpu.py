@@ -1,15 +1,16 @@
-"""Decode one-row HDF5 bitshuffle+LZ4 chunks of (5, 64, 64) float32 on CUDA."""
+"""Decode one-row GalaxiesML HDF5 bitshuffle+LZ4 chunks on CUDA."""
 import ctypes as C
 from ctypes.util import find_library
 from functools import lru_cache
 from importlib.resources import files
+from math import prod
 from pathlib import Path
-import struct
 import sys
 from threading import Lock
 
 import numpy as np
 import torch
+from .bitshuffle_layout import BLOCK_ELEMENTS, IMAGE_SHAPES, chunk_header, chunk_size_bounds
 
 
 _module_lock = Lock()
@@ -54,19 +55,19 @@ def _load_module(device):
     driver = C.CDLL("libcuda.so.1")
     module = C.c_void_p()
     _call(driver.cuModuleLoadData, C.byref(module), C.c_char_p(_decoder_ptx()))
-    function = C.c_void_p()
-    try:
-        _call(driver.cuModuleGetFunction, C.byref(function), module, b"decode_images")
-    except RuntimeError:
-        driver.cuModuleUnload(module)
-        raise
-    return driver, module, function
+    return driver, module
 
 
 class ChunkDecoder:
     """Preflight the CUDA decoder on a device and return (GPU images, input labels)."""
 
-    def __init__(self, device="cuda"):
+    def __init__(self, device="cuda", image_shape=(5, 64, 64)):
+        self.image_shape = tuple(image_shape)
+        if self.image_shape not in IMAGE_SHAPES:
+            raise ValueError(f"Unsupported packed image shape {self.image_shape}")
+        row_elements = prod(self.image_shape)
+        shuffled = row_elements - row_elements % 8
+        self.blocks = (shuffled + BLOCK_ELEMENTS - 1) // BLOCK_ELEMENTS
         device = torch.device(device)
         if (device.type != "cuda" or not sys.platform.startswith("linux")
                 or not torch.version.cuda or not torch.cuda.is_available()):
@@ -77,7 +78,10 @@ class ChunkDecoder:
             raise RuntimeError(f"CUDA device {self.device} is unavailable")
         try:
             with torch.cuda.device(self.device), _module_lock:
-                self.driver, self.module, self.function = _load_module(self.device)
+                self.driver, self.module = _load_module(self.device)
+                self.function = C.c_void_p()
+                kernel = b"decode_images_127" if self.image_shape == (5, 127, 127) else b"decode_images"
+                _call(self.driver.cuModuleGetFunction, C.byref(self.function), self.module, kernel)
         except OSError as exc:
             raise RuntimeError(f"Unable to load the CUDA chunk decoder: {exc}") from exc
 
@@ -96,7 +100,7 @@ class ChunkDecoder:
         if count > 65535:
             raise ValueError("Too many compressed chunks for one CUDA batch")
         with torch.cuda.device(self.device):
-            pixels = torch.empty((count, 5, 64, 64), dtype=torch.float32, device=self.device)
+            pixels = torch.empty((count, *self.image_shape), dtype=torch.float32, device=self.device)
             if count:
                 stream = torch.cuda.current_stream(self.device)
                 data = payload.to(self.device, non_blocking=True)
@@ -104,7 +108,7 @@ class ChunkDecoder:
                 invalid = torch.zeros((), dtype=torch.int32, device=self.device)
                 ptrs = [C.c_void_p(t.data_ptr()) for t in (data, offsets, pixels, invalid)]
                 params = (C.c_void_p * len(ptrs))(*(C.addressof(p) for p in ptrs))
-                _call(self.driver.cuLaunchKernel, self.function, 10, count, 1, 128, 1, 1, 0,
+                _call(self.driver.cuLaunchKernel, self.function, self.blocks, count, 1, 128, 1, 1, 0,
                       C.c_void_p(stream.cuda_stream), params, None)
                 # Check a single word on this stream before exposing any pixels.
                 bad_row = invalid.item()
@@ -115,13 +119,15 @@ class ChunkDecoder:
 
 def raw_batches(file, order, batch_size):
     ds = file["image"]
+    header = chunk_header(ds.shape[1:])
+    minimum, maximum = chunk_size_bounds(ds.shape[1:])
     all_labels = file["specz_redshift"][:]
     for start in range(0, len(order), batch_size):
         rows = order[start:start + batch_size]
         chunks = [None] * len(rows)
         for i in np.argsort(rows):
             mask, chunk = ds.id.read_direct_chunk((int(rows[i]), 0, 0, 0))
-            if mask or not 16 <= len(chunk) <= 2 * 81920 or struct.unpack_from(">QI", chunk) != (81920, 8192):
+            if mask or not minimum <= len(chunk) <= maximum or not chunk.startswith(header):
                 raise ValueError("Unexpected bitshuffle chunk format in the private test copy")
             chunks[i] = chunk
         bounds = torch.empty(len(rows) + 1, dtype=torch.int32, pin_memory=True)

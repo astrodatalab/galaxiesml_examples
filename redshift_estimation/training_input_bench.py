@@ -22,9 +22,9 @@ import h5py
 import numpy as np
 
 from .hdd_memory import warm_cache_budget_bytes
+from .bitshuffle_layout import BLOCK_ELEMENTS, IMAGE_SHAPES
 
 MIB = 1024**2
-ROW = 5 * 64 * 64 * 4
 DEFAULT_FILE = "/data/HSC/HSC_v6/step2A/64x64/5x64x64_training.hdf5"
 
 
@@ -63,13 +63,13 @@ def memory_check(rss_mib):
 def check_source(path):
     with h5py.File(path, "r") as src:
         image, labels = src["image"], src["specz_redshift"]
-        if (image.shape[1:] != (5, 64, 64) or image.dtype.str != "<f4"
+        if (image.shape[1:] not in IMAGE_SHAPES or image.dtype.str != "<f4"
                 or image.id.get_offset() is None or image.chunks or image.file.id != src.id
                 or image.id.get_create_plist().get_external_count()):
-            raise ValueError("Expected a local contiguous (N,5,64,64) little-endian float32 image dataset.")
+            raise ValueError("Expected local contiguous 64×64 or 127×127 five-band little-endian float32 images.")
         if labels.shape not in [(len(image),), (len(image), 1)] or labels.dtype.kind not in "fiu":
             raise ValueError("Expected a scalar specz_redshift label for each image.")
-        return len(image)
+        return image.shape
 
 
 def private_dir(path, supplied, required):
@@ -92,11 +92,11 @@ def private_dir(path, supplied, required):
 
 def prepare(path, folder, args):
     import hdf5plugin
-    n = check_source(path)
+    n, *shape = check_source(path)
     rows = np.sort(np.random.default_rng(5897).choice(n, args.samples + args.batch_size,
                                                       replace=False))
     np.save(folder / "rows.npy", rows)
-    layouts = {"lz4": hdf5plugin.Bitshuffle(nelems=2048, cname="lz4")}
+    layouts = {"lz4": hdf5plugin.Bitshuffle(nelems=BLOCK_ELEMENTS, cname="lz4")}
     if args.compare_original:
         resident, pages = cache_state(path, rows, evict=True)
         print(f"Before packing: {resident}/{pages} selected source pages resident.", flush=True)
@@ -108,8 +108,8 @@ def prepare(path, folder, args):
         files = [stack.enter_context(h5py.File(folder / f"{name}.h5", "x")) for name in layouts]
         datasets = []
         for f, codec in zip(files, layouts.values()):
-            image = f.create_dataset("image", (len(rows),5,64,64), dtype="<f4",
-                                     chunks=(1,5,64,64), **codec)
+            image = f.create_dataset("image", (len(rows), *shape), dtype="<f4",
+                                     chunks=(1, *shape), **codec)
             label = f.create_dataset("specz_redshift", (len(rows),), dtype=src["specz_redshift"].dtype)
             datasets.append((image, label))
         image, label = src["image"], src["specz_redshift"]
@@ -133,12 +133,13 @@ def image_spans(image, rows):
     page = mmap.PAGESIZE
     ranges = []
     offset = image.id.get_offset()
+    row_bytes = math.prod(image.shape[1:]) * image.dtype.itemsize
     for row in rows:
         if offset is None:
             info = image.id.get_chunk_info_by_coord((int(row), 0, 0, 0))
             lo, length = info.byte_offset, info.size
         else:
-            lo, length = offset + int(row)*ROW, ROW
+            lo, length = offset + int(row) * row_bytes, row_bytes
         ranges.append((lo // page * page, (lo + length + page - 1) // page * page))
     merged = []
     for lo, hi in sorted(ranges):
@@ -222,7 +223,7 @@ def worker(args):
         if gpu:
             torch.cuda.synchronize()
     decode_gpu = mode == "gpu"
-    decoder = ChunkDecoder() if decode_gpu else None
+    decoder = ChunkDecoder(image_shape=args.image_shape) if decode_gpu else None
     rows = np.load(args.folder/"rows.npy")
     path = args.file if family == "source" else args.folder/f"{family}.h5"
     trace = np.random.default_rng(5898).permutation(len(rows))
@@ -287,7 +288,7 @@ def worker(args):
 
         # Pay CUDA/library initialization once on a synthetic batch before measuring disk I/O.
         model, optimizer = new_fit()
-        fake = (torch.zeros((args.batch_size,5,64,64)), torch.ones(args.batch_size))
+        fake = (torch.zeros((args.batch_size, *args.image_shape)), torch.ones(args.batch_size))
         fit.train_one_epoch(model, [fake], optimizer, config, 0)
         sync()
         del model, optimizer, fake
@@ -404,16 +405,18 @@ def main():
     if not sys.platform.startswith("linux") or not args.evict_subset:
         parser.error("Run on Linux with --evict-subset while the training file is idle.")
     args.file = args.file.resolve(strict=True)
-    n = check_source(args.file)
+    source_shape = check_source(args.file)
+    n, args.image_shape = source_shape[0], source_shape[1:]
+    row_bytes = math.prod(args.image_shape) * 4
     if not (2 <= args.batch_size <= 1024 and args.batch_size <= args.samples <= 65536
             and args.samples+args.batch_size <= n and args.max_rss_mib > 0 and args.gpu_mib > 0):
         parser.error("Check sample count, batch size, and memory limits against source length.")
-    check_limits(n, ROW, args.batch_size, args.loader_mib)
+    check_limits(n, row_bytes, args.batch_size, args.loader_mib)
     if args.compare_original:
         from importlib.util import find_spec
         if find_spec("redshift_estimation.original") is None:
             parser.error("This comparison needs the archive built with --original-dir.")
-        if shutil.disk_usage("/dev/shm").free < 8 * args.batch_size * (ROW + 4) + 2*MIB:
+        if shutil.disk_usage("/dev/shm").free < 8 * args.batch_size * (row_bytes + 4) + 2*MIB:
             parser.error("Four original readers need additional /dev/shm space. Reduce --batch-size.")
     if args.worker:
         worker(args)
@@ -422,7 +425,7 @@ def main():
     if sys.maxsize <= 2**32 or os.uname().machine != "x86_64":
         parser.error("The packaged codec requires Linux x86-64.")
     os.environ.update(OMP_NUM_THREADS="1", CUBLAS_WORKSPACE_CONFIG=":4096:8", TQDM_DISABLE="1")
-    needed = 3*(args.samples+args.batch_size)*(ROW+4096)
+    needed = 3*(args.samples+args.batch_size)*(row_bytes+4096)
     with private_dir(args.file, args.scratch_dir, needed) as scratch, tempfile.TemporaryDirectory() as libs:
         folder = Path(scratch)
         # Unpack the original portable wheel privately. No installation or network access.

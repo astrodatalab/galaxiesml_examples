@@ -29,7 +29,7 @@ def test_input_mode_rejects_typo(tmp_path):
 
 
 @pytest.mark.parametrize("mode,size,device", [("raw", 64, "cuda"), ("auto", 64, "cpu"),
-                                              ("auto", 127, "cuda")])
+                                              ("auto", 63, "cuda")])
 def test_raw_and_unsupported_paths_do_not_create_packs(tmp_path, mode, size, device):
     args = make_args(tmp_path, size)
     args.hdf5_input = mode
@@ -46,10 +46,11 @@ requires_cuda_packing = pytest.mark.skipif(
 
 
 @requires_cuda_packing
-def test_training_default_packs_reuses_and_matches_raw_updates(tmp_path):
+@pytest.mark.parametrize("size", [64, 127])
+def test_training_default_packs_reuses_and_matches_raw_updates(tmp_path, size):
     from redshift_estimation.pytorch.packed_loader import PackedCUDADataLoader
 
-    args = make_args(tmp_path)
+    args = make_args(tmp_path, size)
     def run():
         training.set_seed(194)
         model = torch.nn.Sequential(torch.nn.AdaptiveAvgPool2d(1), torch.nn.Flatten(),

@@ -1,10 +1,11 @@
-"""Prepare persistent Bitshuffle/LZ4 image files for the 64×64 CUDA input path."""
+"""Prepare persistent Bitshuffle/LZ4 images for the GalaxiesML CUDA input path."""
 
 import argparse
 from contextlib import contextmanager
 import errno
 import hashlib
 import json
+from math import prod
 import os
 from pathlib import Path
 import shutil
@@ -15,22 +16,19 @@ import h5py
 import numpy as np
 
 from .hdf5_cache import _row_ranges, _selected_rows
+from .bitshuffle_layout import BLOCK_ELEMENTS, IMAGE_SHAPES, chunk_size_bounds
 
 
 _FORMAT = "galaxiesml-bitshuffle-lz4-v1"
-_IMAGE_SHAPE = (5, 64, 64)
-_CHUNK = (1, *_IMAGE_SHAPE)
-_BLOCK_ROWS = 128  # 10 MiB of uncompressed images
+_STAGING_BYTES = 10 * 1024**2
 _BITSHUFFLE_ID = 32008
-# Ten blocks per image; LZ4_compressBound(n) = n + n//255 + 16.
-_MAX_CHUNK_BYTES = 12 + 10 * (4 + 8192 + 8192 // 255 + 16)
 _HDF5_MARGIN = 16 * 1024
 
 
 def _supported(file):
     images = file.get("image")
     return (isinstance(images, h5py.Dataset) and images.shape is not None
-            and images.shape[1:] == _IMAGE_SHAPE and images.dtype.str == "<f4"
+            and images.shape[1:] in IMAGE_SHAPES and images.dtype.str == "<f4"
             and images.file.id == file.id and not images.is_virtual
             and not images.id.get_create_plist().get_external_count())
 
@@ -48,7 +46,7 @@ def _source_signature(path):
     return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
 
 
-def _cache_hit(path, signature, count, rows):
+def _cache_hit(path, signature, count, rows, shape):
     """Only accept a finished file with the expected identity, rows and codec."""
     if not os.path.lexists(path):
         return False
@@ -58,9 +56,9 @@ def _cache_hit(path, signature, count, rows):
                 image = file["image"]
                 layout = image.id.get_create_plist()
                 codec, _, options, _ = layout.get_filter(0)
-                if (image.shape == (count, *_IMAGE_SHAPE) and image.chunks == _CHUNK
+                if (image.shape == (count, *shape) and image.chunks == (1, *shape)
                         and image.dtype.str == "<f4" and layout.get_nfilters() == 1
-                        and codec == _BITSHUFFLE_ID and options[2:] == (4, 2048, 2)
+                        and codec == _BITSHUFFLE_ID and options[2:] == (4, BLOCK_ELEMENTS, 2)
                         and file.attrs["all_rows"] == (rows is None)
                         and (rows is None or np.array_equal(file["source_rows"][:], rows))):
                     return True
@@ -84,21 +82,24 @@ def _build_lock(directory, signature):
         yield
 
 
-def _block_capacity(path, file_limit, reserve, requested):
+def _block_capacity(path, file_limit, reserve, requested, max_chunk_bytes):
     available = shutil.disk_usage(os.path.dirname(path)).free
     code = errno.ENOSPC
     if file_limit is not None:
         remaining = file_limit - os.path.getsize(path)
         if remaining < available:
             available, code = remaining, errno.EFBIG
-    if available < reserve + (_MAX_CHUNK_BYTES if requested else 0):
+    if available < reserve + (max_chunk_bytes if requested else 0):
         reason = "per-file size limit" if code == errno.EFBIG else "available disk space"
         raise OSError(code, f"Packed HDF5 output would exceed {reason}", path)
-    return min(requested, (available - reserve) // _MAX_CHUNK_BYTES)
+    return min(requested, (available - reserve) // max_chunk_bytes)
 
 
 def _write_pack(path, images, signature, rows):
     count = len(images) if rows is None else len(rows)
+    shape = images.shape[1:]
+    block_rows = max(1, _STAGING_BYTES // (images.dtype.itemsize * prod(shape)))
+    frame_bytes, max_chunk_bytes = chunk_size_bounds(shape)
     file_limit = None
     if os.name == "posix":
         import resource
@@ -106,11 +107,10 @@ def _write_pack(path, images, signature, rows):
         if soft != resource.RLIM_INFINITY:
             file_limit = soft
 
-    # Allow for the fixed-array chunk index, ten block lengths and an image header
-    # per row, and the subset's contiguous row map, before creating HDF5 metadata.
+    # Reserve the chunk index, per-image framing and optional source row map.
     index_bytes = 32 * count
     metadata = _HDF5_MARGIN + index_bytes + (0 if rows is None else rows.nbytes)
-    _block_capacity(path, file_limit, metadata + count * (12 + 10 * 4), 0)
+    _block_capacity(path, file_limit, metadata + count * frame_bytes, 0, max_chunk_bytes)
 
     try:
         import hdf5plugin
@@ -125,21 +125,22 @@ def _write_pack(path, images, signature, rows):
     # HDF5 1.10 can index a fixed grid of chunks by row in a compact array.
     # Only an empty selection needs a growable first axis to permit a one-row chunk.
     with h5py.File(path, "w", libver=("v110", "v110")) as file:
-        packed = file.create_dataset("image", (count, *_IMAGE_SHAPE), dtype="<f4",
-                                     maxshape=(count or None, *_IMAGE_SHAPE), chunks=_CHUNK,
-                                     **hdf5plugin.Bitshuffle(nelems=2048, cname="lz4"))
+        packed = file.create_dataset("image", (count, *shape), dtype="<f4",
+                                     maxshape=(count or None, *shape), chunks=(1, *shape),
+                                     **hdf5plugin.Bitshuffle(nelems=BLOCK_ELEMENTS, cname="lz4"))
         if rows is not None:
             file.create_dataset("source_rows", data=rows)
         file.attrs["all_rows"] = rows is None
         file.attrs["signature"] = signature
         file.flush()
-        stage = np.empty((min(_BLOCK_ROWS, count), *_IMAGE_SHAPE), dtype="<f4")
+        stage = np.empty((min(block_rows, count), *shape), dtype="<f4")
         start = 0
         while start < count:
             # HDF5 allocates the chunk index on its first image write. Flush each
             # block so the next budget reflects the actual compressed file size.
             reserve = _HDF5_MARGIN + (index_bytes if start == 0 else 0)
-            size = _block_capacity(path, file_limit, reserve, min(_BLOCK_ROWS, count - start))
+            size = _block_capacity(path, file_limit, reserve, min(block_rows, count - start),
+                                   max_chunk_bytes)
             stop = start + size
             ranges = ([(start, stop)] if rows is None
                       else _row_ranges(rows[start:stop], len(images)))
@@ -171,7 +172,7 @@ def prepare_packed(source, *, rows=None, cache_dir=None):
 
     with h5py.File(source, "r") as file:
         if not _supported(file):
-            raise ValueError(f"{source}: expected a local (N,5,64,64) little-endian float32 "
+            raise ValueError(f"{source}: expected a local 64×64 or 127×127 five-band little-endian float32 "
                              "image dataset with storage in the source file")
         images = file["image"]
         count = len(images)
@@ -186,10 +187,10 @@ def prepare_packed(source, *, rows=None, cache_dir=None):
             target = directory / f"{stem}-{digest}.h5"
 
         def cached():
-            if rows is not None and _cache_hit(target, signature, len(rows), rows):
+            if rows is not None and _cache_hit(target, signature, len(rows), rows, images.shape[1:]):
                 check_source_identity()
                 return target
-            if _cache_hit(full, signature, count, None):
+            if _cache_hit(full, signature, count, None, images.shape[1:]):
                 check_source_identity()
                 return full
             return None
@@ -217,7 +218,7 @@ def prepare_packed(source, *, rows=None, cache_dir=None):
                 try:
                     os.link(temp, target)
                 except FileExistsError:
-                    if not _cache_hit(target, signature, selected_count, rows):
+                    if not _cache_hit(target, signature, selected_count, rows, images.shape[1:]):
                         raise
             finally:
                 os.unlink(temp)

@@ -4,6 +4,25 @@ from redshift_estimation.training_input_bench import prefetched, check_limits
 
 
 class TrainingBenchmarkTest(unittest.TestCase):
+    def test_127_benchmark_selects_pages_using_full_rows(self):
+        import h5py
+        import mmap
+        import numpy as np
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        from redshift_estimation.training_input_bench import check_source, image_spans
+
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "image.h5"
+            with h5py.File(path, "w") as f:
+                image = f.create_dataset("image", data=np.zeros((3, 5, 127, 127), dtype="<f4"))
+                f["specz_redshift"] = [1., 2., 3.]
+                offset = image.id.get_offset() + 2 * 322580
+                page = mmap.PAGESIZE
+                self.assertEqual(image_spans(image, [2]), [
+                    (offset // page * page, (offset + 322580 + page - 1) // page * page)])
+            check_source(path)
+
     def test_zipapp_selects_mkl_layer_before_import_and_passes_it_to_children(self):
         import os
         from pathlib import Path

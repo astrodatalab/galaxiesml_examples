@@ -32,7 +32,7 @@ if __name__ == "__main__":
 
 ### Tuning PyTorch input on Linux
 
-Set the options on the argument object passed to `get_dataloaders` or `train`. On Linux, a CUDA training device selects automatic Bitshuffle + LZ4 packing for local five-band 64×64 little-endian float32 images with scalar labels. The loader prepares training and validation images before the first update, then decodes each batch on the selected GPU. Labels come from the original file. Lossless packs can be shared across runs.
+Set the options on the argument object passed to `get_dataloaders` or `train`. On Linux, a CUDA training device selects automatic Bitshuffle + LZ4 packing for local five-band little-endian float32 images with scalar labels. Both GalaxiesML v6.1 resolutions, 64×64 and 127×127, are packed and decoded at their native size. The loader prepares training and validation images before the first update, then decodes each batch on the selected GPU. Labels come from the original file. Lossless packs can be shared across runs.
 
 ```python
 args.device = "cuda"
@@ -49,9 +49,19 @@ python -m redshift_estimation.pack_hdf5 \
     /mnt/raid/galaxies/5x64x64_validation_with_morphology.hdf5
 ```
 
+To prepare every v6.1 training, validation and testing split in a single directory, use Bash brace expansion. The command processes one file at a time and reuses completed packs.
+
+```bash
+data_dir=/path/to/GalaxiesML-v6.1
+python -m redshift_estimation.pack_hdf5 \
+    "$data_dir"/5x{64x64,127x127}_{training,validation,testing}_with_morphology.hdf5
+```
+
+For 127×127 training, set `args.image_size = 127` and point `args.train_path` and `args.validation_path` at the 127×127 originals. One decoded batch of 256 five-band images occupies 78.8 MiB, compared with 20 MiB at 64×64. Reduce the batch size if model activations exceed available GPU memory. Offline preparation stages up to 10 MiB of uncompressed pixels at a time at either resolution.
+
 The packer writes image files under `.galaxiesml-packed` beside each source. Keep passing the **original paths** to the trainer so it can locate labels and match each pack to its source. For a different writable HDD directory, pass `--cache-dir /path/to/packs` to the preparation command and set `args.packed_cache_dir` to the same path during training. A full pack serves any subset. Without a full pack, a fractional training run packs only its selected rows. A changed source file gets a new cache identity. Reserve space for both the sources and the persistent packs.
 
-**Use raw input.** Set `args.hdf5_input = "raw"` to bypass packing and stream directly from HDF5. CPU, native Windows, and 127×127 runs also use the ordinary loader. If CUDA decoding or writing the pack is unavailable during automatic setup, the trainer can fall back to source reads. The following worker and warm-up settings apply to that raw path. The packed loader reads ahead by one batch.
+**Use raw input.** Set `args.hdf5_input = "raw"` to bypass packing and stream directly from HDF5. CPU and native Windows runs also use the ordinary loader. If CUDA decoding or writing the pack is unavailable during automatic setup, the trainer can fall back to source reads. The following worker and warm-up settings apply to that raw path. The packed loader reads ahead by one batch.
 
 `prefetch_factor` is the number of batches queued **per worker**. At batch size 256, four workers with two batches each can queue about 160 MiB of 64×64 float32 images or 630 MiB at 127×127, plus labels and working buffers. In a container, check available shared memory with `df -h /dev/shm`. To select a process start method explicitly, set `args.multiprocessing_context = "forkserver"` inside the main guard. Omit both worker-only options when using `num_workers=0`.
 
@@ -98,6 +108,8 @@ python -u galaxies_hdd_train.pyz --file /path/to/training.hdf5 --evict-subset
 ```
 
 Use `--scratch-dir` for a writable directory on the source filesystem. To compare with a separate copy of the starting PyTorch implementation, pass `--original-dir` to the builder with the directory containing its `data_manage.py`, `hdf5_training.py` and `utils.py`, then pass `--compare-original` to the archive.
+
+For a 127×127 file, start the probe with `--batch-size 64` to fit the default 384 MiB loader budget. The probe calculates its page ranges, disk and memory estimates from the input dimensions.
 
 On the same HDD with PyTorch 2.3.1, a matched trial used 2,048 training images, 256 held-out images and eight Adam updates. The original four-worker loader took **11.509 s** cold and **0.755 s** on replay. The packed LZ4/GPU benchmark took **3.759 s** and **0.205 s**, with identical inputs, losses and final model state. Creating the packed copy took **14.308 s**, making the first cold run **18.067 s** including preparation. The current single-reader source path took **14.082 s** cold and **0.323 s** on replay. These comparisons measure a fixed subset and ordering.
 

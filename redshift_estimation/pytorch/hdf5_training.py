@@ -106,7 +106,7 @@ def subsample_dataset(dataset, fraction, seed=GLOBAL_SEED):
 
 
 def _packed_cuda_loaders(args, datasets):
-    """Prepare supported splits before the first update, sharing one CUDA decoder."""
+    """Prepare supported splits before the first update, decoding each at its native size."""
     mode = getattr(args, "hdf5_input", "auto")
     if mode not in ("auto", "raw"):
         raise ValueError("hdf5_input must be 'auto' or 'raw'")
@@ -120,7 +120,6 @@ def _packed_cuda_loaders(args, datasets):
     from ..pack_hdf5 import prepare_packed, supports_packing
     from .packed_loader import PackedCUDADataLoader
 
-    decoder = None
     for split, dataset in enumerate(datasets):
         base = dataset.dataset if isinstance(dataset, torch.utils.data.Subset) else dataset
         if not len(dataset) or not supports_packing(base.src):
@@ -129,13 +128,13 @@ def _packed_cuda_loaders(args, datasets):
             label = file[base.y_key]
             if label.shape not in ((len(base),), (len(base), 1)) or label.dtype.kind not in "fiu":
                 continue
-        if decoder is None:
-            try:
-                decoder = ChunkDecoder(device)
-            except (OSError, RuntimeError, ImportError) as error:
-                warnings.warn(f"CUDA LZ4 decoder unavailable; reading source HDF5: {error}",
-                              RuntimeWarning, stacklevel=2)
-                break
+            image_shape = file["image"].shape[1:]
+        try:
+            decoder = ChunkDecoder(device, image_shape)
+        except (OSError, RuntimeError, ImportError) as error:
+            warnings.warn(f"CUDA LZ4 decoder unavailable; reading source HDF5: {error}",
+                          RuntimeWarning, stacklevel=2)
+            break
         rows = base._indices[dataset.indices] if dataset is not base else None
         try:
             packed = prepare_packed(base.src, rows=rows,

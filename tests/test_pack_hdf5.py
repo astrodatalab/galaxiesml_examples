@@ -117,7 +117,7 @@ def test_reads_only_selected_runs_in_bounded_blocks(source, rows, packer, monkey
         reads.append(list(range(*selection.indices(7))))
         return read_direct(dataset, dest, source_sel, dest_sel)
 
-    monkeypatch.setattr(packer, "_BLOCK_ROWS", 2)
+    monkeypatch.setattr(packer, "_STAGING_BYTES", 2 * 81920)
     monkeypatch.setattr(h5py.Dataset, "read_direct", record_read)
     packer.prepare_packed(source, rows=rows)
     assert reads == ([[0, 1], [2, 3], [4, 5], [6]] if rows is None else [[1, 2], [4], [6]])
@@ -129,7 +129,7 @@ def test_rejects_external_storage_and_unsupported_layouts(tmp_path, source, pack
         path = tmp_path / f"{kind}.h5"
         with h5py.File(path, "w") as file:
             if kind == "shape":
-                file.create_dataset("image", (2, 5, 127, 127), dtype="<f4")
+                file.create_dataset("image", (2, 5, 63, 63), dtype="<f4")
             elif kind == "endian":
                 file.create_dataset("image", (2, 5, 64, 64), dtype=">f4")
             elif kind == "link":
@@ -144,6 +144,24 @@ def test_rejects_external_storage_and_unsupported_layouts(tmp_path, source, pack
         assert not packer.supports_packing(path)
         with pytest.raises(ValueError, match="image"):
             packer.prepare_packed(path)
+
+
+def test_large_images_use_bounded_staging_and_reuse_the_full_pack(tmp_path, packer, monkeypatch):
+    pytest.importorskip("hdf5plugin")
+    path = tmp_path / "large.h5"
+    with h5py.File(path, "w") as file:
+        file.create_dataset("image", (40, 5, 127, 127), dtype="<f4")
+        file["image"][39] = 39
+    read_direct = h5py.Dataset.read_direct
+    def checked_read(dataset, dest, *args, **kwargs):
+        assert dest.nbytes <= 10 * 1024**2
+        return read_direct(dataset, dest, *args, **kwargs)
+    monkeypatch.setattr(h5py.Dataset, "read_direct", checked_read)
+    ready = packer.prepare_packed(path)
+    assert packer.prepare_packed(path, rows=[39, 0]) == ready
+    with h5py.File(ready, "r") as packed:
+        assert packed["image"].chunks == (1, 5, 127, 127)
+        np.testing.assert_array_equal(packed["image"][39], 39)
 
 
 def test_empty_selection_and_index_validation(source, packer):
@@ -250,7 +268,7 @@ def test_falling_free_space_stops_before_next_image_block(source, packer, monkey
         return usage._replace(free=usage.free if used < 80000 else 0)
 
     monkeypatch.setattr(shutil, "disk_usage", constrained_space)
-    monkeypatch.setattr(packer, "_BLOCK_ROWS", 2)
+    monkeypatch.setattr(packer, "_STAGING_BYTES", 2 * 81920)
     with pytest.raises(OSError) as failure:
         packer.prepare_packed(source, cache_dir=cache)
     assert failure.value.errno == errno.ENOSPC
