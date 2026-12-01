@@ -95,19 +95,7 @@ Run the standalone probe on Linux or Windows with Python 3.10+, h5py and NumPy. 
 python3 -u tools/benchmark_packed_shards.py /path/to/prepared-full.h5
 ```
 
-On the **local Windows desktop G: SATA HDD** (WD20EZRZ, h5py 3.11, HDF5 1.12.1), the probe timed delivery and hashing of the compressed packets for 768 shuffled 64×64 images in batches of 64. Each of two seeds used the same rows for every layout. Direct trials bypassed the Windows file cache and followed a 384 MiB read of unrelated data. Drive caches can still contribute. The replay followed a buffered priming pass. These are input timings. The ResNet18 and Keras measurements below include training.
-
-| Packet layout | Batches per window | Median direct | Median replay |
-| --- | ---: | ---: | ---: |
-| Existing HDF5 pack, HDF5 chunk lookup | 1 | 6.404 s | 0.476 s |
-| Same HDF5 pack, mapped offset index | 1 | 6.016 s | 0.056 s |
-| Same HDF5 pack, mapped offset index | 4 | 5.810 s | 0.055 s |
-| One flat packet file, mapped index | 4 | 5.485 s | 0.055 s |
-| Eight physical shards, mapped index | 4 | 5.524 s | 0.055 s |
-
-Window size four staged at most **17.6 MiB** of packets from the **1,125.4 MiB** working set. On the existing indexed pack, median worst later-batch wait grew from **0.616 s to 1.982 s**. Every batch matched the source packet bytes in sampler order. The production loader uses the mapped index and one-batch read-ahead.
-
-On the **local RTX 3090 under WSL2**, using the existing full 64×64 packs on the Windows-mounted **G: HDD**, adding the training index took **1.42 s** for 204,573 images (2.34 MiB). Adding the validation index took **0.19 s** for 40,914 images. In a primed ResNet18 comparison, each pass trained on 256 images and validated on 51 at batch size 64. Median train-plus-validation time over two runs per mode was **6.974 s** with per-row HDF5 chunk lookup and **0.258 s** with the mapped index (h5py 3.16, HDF5 2.0). Losses and final model weights matched. These figures reflect metadata access across the WSL2 Windows mount. Aurora's native ext4 filesystem has different lookup costs.
+The probe reports packet reads, assembly and hashing for alternative layouts. The training comparisons below use the original application loaders as their baselines.
 
 #### End-to-end training
 
@@ -122,25 +110,20 @@ python -m redshift_estimation.benchmark_keras_hdd --file /path/to/training.hdf5 
     --baseline-loader "$baseline" --evict-subset
 ```
 
-In a matched run on a single SATA HDD with an RTX A6000, TensorFlow 2.11 and batch size 256, the first training and validation pass took **4.931 s → 3.981 s** and storage reads fell **418.3 → 189.9 MiB**. The replay took **0.556 s → 0.493 s**, with zero storage reads in both cases. All compared values matched. The timings include Keras first-fit overhead.
+**PyTorch ResNet18.** The benchmark runs the starting four-worker loader and the PR's packed CUDA loader on the same filesystem. Use the full-pack invocation below to reproduce the before-and-after timings.
 
-**PyTorch ResNet18.** The benchmark compares the ordinary HDF5 source with a private packed copy of the same subset on the same filesystem. It supports raw chunks, lossless Bitshuffle + LZ4, CPU or CUDA decoding, and a one-batch prefetch queue. Packing and training times are reported separately. The benchmark discards its private pack at exit. The regular CUDA trainer uses the persistent packs described above.
-
-Build the archive with Python, a Linux x86-64 hdf5plugin wheel compatible with the training environment, the CUDA NVRTC library, and the torchvision source directory and license. For example, set the four uppercase shell variables below to their respective paths. The tested codec wheel was hdf5plugin 5.1.0.
+Build the archive with Python, a Linux x86-64 hdf5plugin wheel compatible with the training environment, the CUDA NVRTC library, and the torchvision source directory and license. Set `ORIGINAL_PYTORCH_DIR` to the directory containing the original `data_manage.py`, `hdf5_training.py` and `utils.py`. The tested codec wheel was hdf5plugin 5.1.0.
 
 ```bash
 python tools/build_hdd_training_probe.py --output galaxies_hdd_train.pyz \
-    --wheel "$HDF5PLUGIN_WHEEL" --nvrtc "$NVRTC_LIBRARY" \
+    --wheel "$HDF5PLUGIN_WHEEL" --nvrtc "$NVRTC_LIBRARY" --original-dir "$ORIGINAL_PYTORCH_DIR" \
     --torchvision-root "$TORCHVISION_ROOT" --torchvision-license "$TORCHVISION_LICENSE"
-python -u galaxies_hdd_train.pyz --file /path/to/training.hdf5 --evict-subset
 ```
 
-Use `--scratch-dir` for a writable directory on the source filesystem. To compare with a separate copy of the starting PyTorch implementation, pass `--original-dir` to the builder with the directory containing its `data_manage.py`, `hdf5_training.py` and `utils.py`, then pass `--compare-original` to the archive.
-
-To compare the original raw loader, serial indexed reads and the adaptive indexed loader, build the archive with `--original-dir` and run:
+Use `--scratch-dir` for a writable directory on the source filesystem. For the baseline and current loader, compare `source-original` and `packed-adaptive` in the report.
 
 ```bash
-python3 -u galaxies_hdd_train.pyz --evict-subset --compare-reads --full-pack
+python3 -u galaxies_hdd_train.pyz --file /path/to/training.hdf5 --evict-subset --compare-reads --full-pack
 ```
 
 Both rounds train and validate on the same rows, reversing the order of the three loaders. The report shows preparation time, cold and replay train-plus-validation times, and throughput. For the adaptive loader, `cold_dispatches` counts batches that used concurrent reads. Use `--compare-index` to isolate HDF5 chunk lookup versus the mapped index with serial reads. Full packs persist on the source filesystem. Use `--cache-dir` for an existing pack location, or omit `--full-pack` for a temporary compact pack.
@@ -149,41 +132,31 @@ Check the selected-page residency before interpreting cold timings. On private b
 
 For a 127×127 file, start the probe with `--batch-size 64` to fit the default 384 MiB loader budget. The probe calculates its page ranges, disk and memory estimates from the input dimensions.
 
-**Local G: HDD and RTX 3090, adaptive indexed reads.** This ResNet18 comparison used the full 204,573-row 64×64 pack, eight shuffled training batches and one validation batch (256 images each). The source and pack were on an ext4 virtual disk backed by the local WD20EZRZ HDD. The software was Ubuntu WSL2, PyTorch 2.5.1, CUDA 12.1, h5py 3.16 and HDF5 2.0. Cold times are medians from two rounds run in opposite order, excluding one-time pack creation.
+#### Results against the original loaders
 
-| Loader | Cold train + validation | First cold update | Cold training input wait |
-| --- | ---: | ---: | ---: |
-| Original four-worker raw HDF5 | 17.463 s | 7.197 s | 13.699 s |
-| Indexed LZ4, serial reads | 19.415 s | 2.276 s | 15.959 s |
-| Indexed LZ4, adaptive reads | **12.361 s** | **1.565 s** | **9.352 s** |
+The Keras baseline is the original HDF5 generator from upstream `main` at `c3b633b`. The PyTorch ResNet18 example was supplied separately. Its baseline is the original four-worker raw HDF5 loader and training functions from that upload. Each comparison uses the same model, rows, batch order and update count within its framework. [Upstream redshift examples](https://github.com/astrodatalab/galaxiesml_examples/tree/c3b633bd8826d19a171a3b1435b41e5c646e80a9/redshift_estimation)
 
-Adaptive reads cut cold wall time **29.2% versus raw** and **36.3% versus serial indexed reads**. Every cold trial started with zero selected pages resident. Windows physical-disk counters recorded approximately 195.5 MiB from G: for raw and 166.8 MiB for either packed path, with zero on replay. The adaptive loader dispatched concurrent reads for all nine cold batches and zero replay batches in each round. Batches, losses, update counts and final weights matched.
+**Training plus validation, before and after.** Each pass used 2,048 training images and 256 held-out images at 64×64. PyTorch sampled from the full 204,573-image training file with the LZ4 pack prepared. Keras read ordinary HDF5 in both cases.
 
-In a separate warm check, each loader replayed the selected batches eight times on the same local desktop. Median training plus validation took **1.888 s** with the original four-worker raw loader, **0.882 s** with the indexed loader from commit `0d36062`, and **0.746 s** with adaptive reads. Median input wait across the eight training steps was **78.5 ms** for the previous indexed loader and **77.7 ms** for adaptive reads. Both packed paths read zero bytes from storage on replay. Desktop GPU timings varied across passes.
-
-**Aurora PyTorch ResNet18, adaptive reads from the full 64×64 pack.** Aurora reused its 204,573-image pack and index in 0.004 s. The source and pack were on the single Seagate HDD mounted at `/data` (ext4). The RTX A6000 ran PyTorch 2.3.1 with CUDA 12.1, h5py 3.11.0 and HDF5 1.14.2. Each pass used the same eight shuffled batches of 256 training images and one held-out batch. These are medians from two rounds in opposite order. Totals include validation. Training rates include input wait.
-
-| Loader | Cold total | Cached replay | First cold update | Train images/s, cold / replay | ms/update, cold / replay |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Original four-worker raw HDF5 | 11.684 s | 0.809 s | 4.774 s | 217 / 3,962 | 1,181.6 / 64.6 |
-| Indexed LZ4, serial reads | 13.600 s | **0.223 s** | 1.517 s | 169 / 10,007 | 1,517.2 / 25.6 |
-| Indexed LZ4, adaptive reads | **7.554 s** | 0.228 s | **0.860 s** | 304 / 9,790 | 842.2 / 26.1 |
-
-Adaptive reads saved **4.130 s (35.3%) cold versus raw** and **6.046 s (44.5%) versus serial indexed reads**. Both indexed paths read 166.0 MiB cold. Adaptive scheduling reduced cold training input wait from 11.975 to 6.569 s. On replay, adaptive reads were **3.55× faster than raw** and took **5 ms longer than serial indexed reads** (2.3%). All nine batches used concurrent reads cold, and zero used them on replay, in both rounds. Cache residency was verified for the selected pages. All replays recorded zero storage reads, all paths reserved 924 MiB of GPU memory, and batches, losses, update counts and final weights matched. These timings cover the sampled batches from the full pack.
-
-**Aurora PyTorch ResNet18, sparse batches from a full 64×64 pack, serial packed reads.** On Aurora's single Seagate SATA HDD (`/data`, ext4) and RTX A6000, the benchmark packed all 204,573 images in the 64×64 training file. Preparation took **190.540 s** including index setup. The persistent pack occupied **13,966.54 MiB** and its index **2.341 MiB**. Each timed pass sampled 2,048 training images and 256 held-out images from that file (batch size 256, eight Adam updates). The table gives medians from two rounds in opposite order, using PyTorch 2.3.1, CUDA 12.1, h5py 3.11.0 and HDF5 1.14.2.
-
-| Input path | Cold train + validation | Cached replay | Cold first update | Training images/s, cold / replay |
+| System and model | Cold baseline | Cold current | Warm baseline | Warm current |
 | --- | ---: | ---: | ---: | ---: |
-| Original raw HDF5, four workers | **11.397 s** | 0.706 s | 4.583 s | 222 / 4,498 |
-| Full LZ4 pack, HDF5 chunk lookup | 36.938 s | 23.448 s | 6.666 s | 62 / 98 |
-| Same full LZ4 pack, mapped index | 13.584 s | **0.220 s** | **1.501 s** | 169 / 10,099 |
+| Aurora, Seagate HDD + RTX A6000, Keras CNN | 4.931 s | **3.981 s (19.3% less time)** | 0.556 s | **0.493 s (11.3% less time)** |
+| Aurora, Seagate HDD + RTX A6000, PyTorch ResNet18 | 11.684 s | **7.554 s (35.3% less time)** | 0.809 s | **0.228 s (71.8% less time)** |
+| Local G: WD20EZRZ HDD + RTX 3090, PyTorch ResNet18 | 17.463 s | **12.361 s (29.2% less time)** | 1.888 s | **0.746 s (60.5% less time)** |
 
-Changing only the packet lookup made the packed pass **2.72× faster cold** and **106.56× faster on replay**. Against the original raw loader, the indexed pass took **19.2% longer cold** and ran **3.21× faster on replay**. It read fewer bytes cold (166.0 vs 188.9 MiB) but spent more training time waiting for input (11.937 vs 8.967 s). The index locates each packet directly. Randomly sampled packets still occupy scattered positions in the full pack. All trials matched batch contents, order, losses, update counts and final weights. Cold passes began with zero selected image pages resident in the Linux file cache. Replays began with all selected pages resident and recorded zero storage reads. A full shuffled epoch on this pack remains unmeasured.
+**Aurora PyTorch training metrics.** One step updates 256 images. Rates and step times include waiting for input and exclude validation.
 
-**Aurora, compact 64×64 subset on the same HDD.** An earlier trial packed only the 2,304 selected rows together. The original four-worker loader took **11.509 s** cold and **0.755 s** on replay. The packed LZ4/GPU benchmark took **3.759 s** and **0.205 s**, with identical inputs, losses and final model state. Creating this compact copy took **14.308 s**, making the first cold run **18.067 s** including preparation. The current single-reader source path took **14.082 s** cold and **0.323 s** on replay.
+| Metric | Original four-worker loader | Current adaptive indexed loader |
+| --- | ---: | ---: |
+| First cold update | 4.774 s | **0.860 s** |
+| Cold training images/s | 217 | **304** |
+| Warm training images/s | 3,962 | **9,790** |
+| Cold ms/update | 1,181.6 | **842.2** |
+| Warm ms/update | 64.6 | **26.1** |
 
-**Local desktop, G: HDD and RTX 3090 under WSL2.** The regular trainer prepared 2,045 training and 409 validation rows in 24.3 s including setup, then reused both packs in 0.056 s in the same process. Second-epoch training and validation took 1.013 s with reused packs and 0.919 s with four raw workers. Both paths matched losses and model weights across two epochs. Host cache residency was uncontrolled in this desktop comparison.
+The PyTorch cold timings are medians of two rounds in opposite order with zero selected image pages resident. Aurora's warm timings use the immediate replays from those rounds. The local warm timings use a separate matched eight-replay check on the same HDD-backed ext4 volume under WSL2. The two machines used PyTorch 2.3.1 and 2.5.1 respectively. Keras used TensorFlow 2.11 and its cold timing includes first-fit overhead.
+
+Cold reads on Aurora fell from 418.3 to 189.9 MiB for Keras and from approximately 189 to 166 MiB for PyTorch. Aurora took 190.54 s for the one-time full PyTorch pack and index build, and 0.004 s to reopen them for the measured run. Each framework matched its baseline's losses and final weights in these tests. Full shuffled epoch timing remains unmeasured.
 
 ### PyTorch CUDA training options
 
