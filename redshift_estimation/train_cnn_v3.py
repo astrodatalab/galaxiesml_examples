@@ -16,6 +16,7 @@ import argparse
 
 from photoz_utils import *
 from DataMakerPlus import *
+from hdf5_cache import warm_image_cache
 
 # Argument Parser for User Inputs
 parser = argparse.ArgumentParser(description="Train CNN for redshift estimation.")
@@ -27,7 +28,23 @@ parser.add_argument('--batch_size', type=int, default=256,
                     help="Batch size for training (default: 256).")
 parser.add_argument('--learning_rate', type=float, default=0.0001, 
                     help="Learning rate (default: 0.0001).")
+parser.add_argument('--data-dir', default='E:/Datasets',
+                    help="Directory containing the three HDF5 splits (default: E:/Datasets).")
+parser.add_argument('--workers', type=int, default=1,
+                    help="Keras Sequence loader threads. Use 2 or more for a worker pool (default: 1).")
+parser.add_argument('--max-queue-size', type=int, default=10,
+                    help="Maximum queued batches when using the worker pool (default: 10).")
+parser.add_argument('--warm-hdd-cache', action='store_true',
+                    help="Warm training images before fit if their working set fits the RAM budget.")
+parser.add_argument('--hdd-cache-budget-mib', type=int,
+                    help="Optional MiB cap for the image warm-up; zero skips the scan.")
 args = parser.parse_args()
+if args.workers < 0:
+    parser.error("--workers must be nonnegative")
+if args.max_queue_size < 1:
+    parser.error("--max-queue-size must be positive")
+if args.hdd_cache_budget_mib is not None and args.hdd_cache_budget_mib < 0:
+    parser.error("--hdd-cache-budget-mib must be nonnegative")
 
 
 # name of the model to save the models
@@ -76,17 +93,19 @@ hparams = {
 }
 
 
-# Dataset Paths
-# Set paths for training, validation, and testing datasets
-TRAIN_PATH = "E:/Datasets/5x64x64_training_with_morphology.hdf5"
-VAL_PATH = "E:/Datasets/5x64x64_validation_with_morphology.hdf5"
-TEST_PATH = "E:/Datasets/5x64x64_testing_with_morphology.hdf5"
-
-# Check Dataset Paths
-# Ensure datasets exist before proceeding
-for path in [TRAIN_PATH, VAL_PATH, TEST_PATH]:
-    if not os.path.exists(path):
-        raise FileNotFoundError(f"Dataset not found: {path}")
+# Keep all splits from one dataset family, preferring the original morphology files.
+missing_by_family = []
+for suffix in ("_with_morphology", ""):
+    paths = [os.path.join(args.data_dir, f"5x{image_size}x{image_size}_{split}{suffix}.hdf5")
+             for split in ("training", "validation", "testing")]
+    missing = [os.path.basename(path) for path in paths if not os.path.isfile(path)]
+    if not missing:
+        TRAIN_PATH, VAL_PATH, TEST_PATH = paths
+        break
+    missing_by_family.append("Missing " + ", ".join(missing))
+else:
+    raise FileNotFoundError(f"No complete HDF5 split family in {args.data_dir}.\n"
+                            + "\n".join(missing_by_family))
 
 # Load the number of training samples
 with h5py.File(TRAIN_PATH, 'r') as f:
@@ -224,7 +243,13 @@ tensorboard_callback = tf.keras.callbacks.TensorBoard(log_dir=log_dir, histogram
 hparam_callback = hp.KerasCallback(log_dir, hparams)
 
 # Train the Model
-model.fit(train_gen, batch_size=BATCH_SIZE, epochs=NUM_EPOCHS, shuffle=True, verbose=1, validation_data=val_gen, callbacks=[tensorboard_callback, model_checkpoint_callback, hparam_callback])
+if args.warm_hdd_cache:
+    warm_image_cache(TRAIN_PATH, gen_args['image_key'], max_mib=args.hdd_cache_budget_mib)
+model.fit(
+    train_gen, batch_size=BATCH_SIZE, epochs=NUM_EPOCHS, shuffle=True, verbose=1,
+    validation_data=val_gen, workers=args.workers, max_queue_size=args.max_queue_size,
+    callbacks=[tensorboard_callback, model_checkpoint_callback, hparam_callback],
+)
 
 # model.load_weights(checkpoint_filepath)
 

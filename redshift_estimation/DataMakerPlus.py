@@ -1,7 +1,9 @@
 
 from __future__ import absolute_import
 
-from typing import Tuple, Union, Optional
+import os
+from threading import Lock
+from typing import Optional
 
 import h5py as h5
 from tensorflow.keras.utils import Sequence
@@ -11,6 +13,7 @@ import numpy as np
 
 available_modes = {"train", "test"}
 available_labels_encoding = {"hot", "smooth", False}
+_AUX_CACHE_BYTES = 64 * 1024 * 1024
 
 class HDF5DataGenerator(Sequence):
     """Just a simple custom Keras HDF5 ImageDataGenerator.
@@ -41,11 +44,9 @@ class HDF5DataGenerator(Sequence):
     shuffle : bool
         Shuffle images at the end of each epoch.
         Default is True.
-    scaler : "std", "norm" or False
-        "std" mode means standardization to range [-1, 1]
-        with 0 mean and unit variance.
-        "norm" mode means normalization to range [0, 1].
-        Default is "std".
+    scaler : bool
+        When enabled, convert images to float32 and divide by 255.
+        Default is True.
     num_classes : None or int
         Specifies the total number of classes
         for labels encoding.
@@ -58,9 +59,9 @@ class HDF5DataGenerator(Sequence):
         smooth factor used by smooth
         labels encoding.
         Default is 0.1.
-    augmenter : albumentations Compose([]) Pipeline or False
-        An albumentations transformations pipeline
-        to apply to each sample.
+    augmenter : callable or False
+        A transform such as albumentations Compose. Called with image=sample
+        for each training image and returns a mapping with an "image" entry.
         Default is False.
     mode : str "train" or "test"
         Model generator type. "train" is used for
@@ -129,11 +130,8 @@ class HDF5DataGenerator(Sequence):
                              'must use a `smooth_factor` '
                              '< 0 smooth_factor <= 1')
 
-        if augmenter and not isinstance(augmenter, Compose):
-            raise ValueError('`augmenter` argument '
-                             'must be an instance of albumentations '
-                             '`Compose` class. '
-                             'Received type: %s' % type(augmenter))
+        if augmenter and not callable(augmenter):
+            raise ValueError("`augmenter` must be callable or False")
         self.augmenter = augmenter
 
         self.src: str = src
@@ -147,59 +145,70 @@ class HDF5DataGenerator(Sequence):
         self.num_classes: int = num_classes
         self.smooth_factor: float = smooth_factor
 
-        self._indices = np.arange(self.__get_dataset_shape(self.image_key, 0))
+        with h5.File(self.src, "r") as file:
+            self._num_items = file[self.image_key].shape[0]
+        self._indices = np.arange(self._num_items)
+        self._reset_reader()
 
     def __repr__(self):
         """Representation of the class."""
         return f"{self.__class__.__name__}({self.__dict__!r})"
 
-    def __get_dataset_shape(self, dataset: str, index: int) -> Tuple[int, ...]:
-        """Get an h5py dataset shape.
-        
-        Arguments
-        ---------
-        dataset : str
-            The dataset key.
-        index : int
-            The dataset index.
-         
-        Returns
-        -------
-        tuple of ints
-            A tuple of array dimensions.
-        """
-        with h5.File(self.src, "r") as file:
-            return file[dataset].shape[index]
+    def _reset_reader(self):
+        self._file = None
+        self._datasets = {}
+        self._cache_remaining = _AUX_CACHE_BYTES
+        self._lock = Lock()
+        self._pid = os.getpid()
 
-    def __get_dataset_items(
-        self,
-        indices: np.ndarray,
-        dataset: Optional[str] = None
-    ) -> Union[np.ndarray, Tuple[np.ndarray, np.ndarray]]:
-        """Get an HDF5 dataset items.
-        
-        Arguments
-        ---------
-        indices : ndarray, 
-            The list of current batch indices.
-        dataset : (optional) str
-            The dataset key. If None, returns
-            a batch of (image tensors, labels).
-            Defaults to None.
-         
-        Returns
-        -------
-        np.ndarray or a tuple of ndarrays
-            A batch of samples.
-        """
-        with h5.File(self.src, "r") as file:
-            if dataset is not None:
-                if dataset == self.numerical_keys:
-                    return file[dataset][indices][:]
-                else:
-                    return file[dataset][indices]
-            else:
-                return (file[self.image_key][indices], file[self.y_key][indices])
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        for key in ("_file", "_datasets", "_cache_remaining", "_lock", "_pid"):
+            del state[key]
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self._reset_reader()
+
+    def _reader_lock(self):
+        # Forked workers must replace both the inherited handles and the lock.
+        if self._pid != os.getpid():
+            self._reset_reader()
+        return self._lock
+
+    def close(self):
+        """Release this process's handles and cache. The next batch reopens them."""
+        with self._reader_lock():
+            self._datasets.clear()
+            self._cache_remaining = _AUX_CACHE_BYTES
+            if self._file is not None:
+                self._file.close()
+                self._file = None
+
+    def _read_dataset(self, key, selection):
+        """Read under the process-local lock, retaining scalar columns that fit."""
+        if key not in self._datasets:
+            if self._file is None:
+                self._file = h5.File(self.src, "r")
+            dataset = self._file[key]
+            if (key != self.image_key and dataset.ndim in (1, 2)
+                    and dataset.shape[1:] in ((), (1,))
+                    and dataset.dtype.kind in "biufc"
+                    and dataset.nbytes <= self._cache_remaining):
+                dataset = dataset[:]
+                self._cache_remaining -= dataset.nbytes
+            self._datasets[key] = dataset
+        dataset = self._datasets[key]
+        values = dataset[selection]
+        if isinstance(selection, slice):
+            # Slicing silently truncates at EOF, unlike indexed reads.
+            if selection.stop is not None and len(values) != selection.stop - selection.start:
+                raise IndexError(f"Dataset {key!r} has too few rows for the batch")
+            # Callers may modify their batch without changing the cached column.
+            if isinstance(dataset, np.ndarray):
+                return values.copy()
+        return values
     
     @property
     def num_items(self) -> int:
@@ -211,8 +220,7 @@ class HDF5DataGenerator(Sequence):
         int
             The total number of examples.
         """
-        with h5.File(self.src, "r") as file:
-            return file[self.image_key].shape[0]
+        return self._num_items
     
     @property 
     def classes(self) -> list:
@@ -227,8 +235,8 @@ class HDF5DataGenerator(Sequence):
             raise ValueError('Canceled. parameter `classes_key` '
                              'is set to None.')
         
-        with h5.File(self.src, "r") as file:
-            return file[self.classes_key][:]
+        with self._reader_lock():
+            return self._read_dataset(self.classes_key, slice(None))
 
     def __len__(self):
         """Denotes the number of batches per epoch.
@@ -238,10 +246,7 @@ class HDF5DataGenerator(Sequence):
         int
             The number of batches per epochs.
         """
-        return int(
-            np.ceil(
-                self.__get_dataset_shape(self.image_key, 0) /
-                float(self.batch_size)))
+        return int(np.ceil(self.num_items / float(self.batch_size)))
 
     @staticmethod
     def apply_labels_smoothing(batch_y: np.ndarray,
@@ -295,7 +300,7 @@ class HDF5DataGenerator(Sequence):
         return batch_y
 
     @staticmethod
-    def apply_normalization(batch_images: np.ndarray) -> np.ndarray:
+    def apply_normalization(batch_images: np.ndarray, *, copy: bool = True) -> np.ndarray:
         """Normalize the pixel intensities. 
         
         Normalize the pixel intensities to the range [0, 1].
@@ -304,92 +309,19 @@ class HDF5DataGenerator(Sequence):
         ---------
         batch_images : np.ndarray
             Batch of image tensors to be normalized.
+        copy : bool
+            Set to False for a privately owned batch to reuse its float32 buffer.
         
         Returns
         -------
         np.ndarray
             A batch of normalized image tensors.
         """
-        return batch_images.astype("float32") / 255.0
+        batch_images = batch_images.astype("float32", copy=copy)
+        batch_images /= 255.0
+        return batch_images
 
-    def __next_batch_test(self, indices: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-        """Generates a batch of test data for the given indices.
-        
-        Arguments
-        ---------
-        index : int
-            The index for the batch.
-            
-        Returns
-        -------
-        tuple of ndarrays
-            A tuple containing a batch of image tensors
-            and their associated labels. Numerical data
-            tensor is optional for mutli-modal models.
-        """
-        # Grab corresponding images from the HDF5 source file.
-        batch_images = self.__get_dataset_items(indices, self.image_key)
-       
-        # Shall we rescale features?
-        if self.scaler:
-            batch_images = self.apply_normalization(batch_images)
-        
-        if self.numerical_keys is not None:
-            batch_numerical = []
-            for key in self.numerical_keys:
-                numerical_data = self.__get_dataset_items(indices, key)
-                batch_numerical.append(numerical_data)
-            batch_numerical = np.stack(batch_numerical, axis=-1)
-            return ((batch_images, batch_numerical),)
-    
-        else:
-            return batch_images
-
-    def __next_batch(self,
-                     indices: np.ndarray) -> Tuple[Tuple[np.ndarray, np.ndarray], np.ndarray]:
-        """Generates a batch of train/val data for the given indices.
-        
-        Arguments
-        ---------
-        index : int
-            The index for the batch.
-            
-        Returns
-        -------
-        tuple of ndarrays
-            A tuple containing a batch of image tensors
-            and their associated labels. Numerical data
-            tensor is optional for mutli-modal models.
-        """
-        # Grab samples (tensors, labels) HDF5 source file.
-        (batch_images, batch_y) = self.__get_dataset_items(indices)
-        
-
-        # Shall we apply any data augmentation?
-        if self.augmenter:
-            batch_images = np.stack(
-                [self.augmenter(image=x)["image"] for x in batch_images], axis=0)
-
-        # Shall we rescale features?
-        if self.scaler:
-            batch_images = self.apply_normalization(batch_images)
-
-        # Shall we apply labels encoding?
-        if self.labels_encoding:
-            batch_y = self.apply_labels_encoding(
-                batch_y,
-                smooth_factor=self.smooth_factor
-                if self.labels_encoding == "smooth" else None,
-            )
-        if self.numerical_keys is not None:    
-            batch_numerical = []
-            for key in self.numerical_keys:
-                numerical_data = self.__get_dataset_items(indices, key)
-                batch_numerical.append(numerical_data)
-            batch_numerical = np.stack(batch_numerical, axis=-1)
-            return ((batch_images, batch_numerical), batch_y)
-        else:
-            return (batch_images, batch_y)
+    _default_normalization = apply_normalization
 
     def __getitem__(
             self,
@@ -410,14 +342,39 @@ class HDF5DataGenerator(Sequence):
             a tuple of image tensors, or a tuple of
             image and numerical data tensors (predict).
         """
-        # Indices for the current batch.
-        indices = np.sort(self._indices[index * self.batch_size:(index + 1) *
-                                        self.batch_size])
+        start = index * self.batch_size
+        indices = np.sort(self._indices[start:start + self.batch_size])
+        # The sampler is a permutation, so a sorted batch spanning its own
+        # length consists entirely of consecutive rows.
+        selection = indices
+        if indices.size and indices[-1] - indices[0] + 1 == indices.size:
+            selection = slice(indices[0], indices[-1] + 1)
 
-        if self.mode == "train":
-            return self.__next_batch(indices)
-        else:
-            return self.__next_batch_test(indices)
+        with self._reader_lock():
+            images = self._read_dataset(self.image_key, selection)
+            if self.mode == "train":
+                labels = self._read_dataset(self.y_key, selection)
+            if self.numerical_keys is not None:
+                columns = [self._read_dataset(key, selection) for key in self.numerical_keys]
+
+        if self.mode == "train" and callable(self.augmenter):
+            images = np.stack([self.augmenter(image=x)["image"] for x in images], axis=0)
+        if self.scaler:
+            normalize = self.apply_normalization
+            if normalize is self._default_normalization:
+                images = normalize(images, copy=False)
+            else:
+                images = normalize(images)
+
+        inputs = images
+        if self.numerical_keys is not None:
+            inputs = (images, np.stack(columns, axis=-1))
+        if self.mode == "test":
+            return (inputs,) if self.numerical_keys is not None else inputs
+        if self.labels_encoding:
+            factor = self.smooth_factor if self.labels_encoding == "smooth" else None
+            labels = self.apply_labels_encoding(labels, smooth_factor=factor)
+        return inputs, labels
 
     def __shuffle_indices(self):
         """If the shuffle parameter is set to True,
