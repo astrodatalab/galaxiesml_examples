@@ -83,6 +83,28 @@ python -m redshift_estimation.benchmark_hdd --file /path/to/training.hdf5
 
 ### Reproducing the training comparisons
 
+#### Comparing a packed file with physical shards
+
+Run the standalone probe on Linux or Windows with Python 3.10+, h5py and NumPy. Pass an existing **full image pack** printed by the preparation command. The probe creates one flat copy of the compressed packets and eight physical shard files from the same 16,384 rows, then removes the copies. The default run needs about 2.7 GiB of available same-volume scratch for 64×64 images. For 127×127, start with `--rows 4096 --shard-rows 512` for a similar scratch requirement.
+
+```bash
+python3 -u tools/benchmark_packed_shards.py /path/to/prepared-full.h5
+```
+
+On the **local Windows desktop G: SATA HDD** (WD20EZRZ, h5py 3.11, HDF5 1.12.1), the probe timed delivery and hashing of the compressed packets for 768 shuffled 64×64 images in batches of 64. Each of two seeds used the same rows for every layout. Direct trials bypassed the Windows file cache and followed a 384 MiB read of unrelated data. Drive caches can still contribute. The replay followed a buffered priming pass. These are input timings. The ResNet18 and Keras measurements below include training.
+
+| Packet layout | Batches per window | Median direct | Median replay |
+| --- | ---: | ---: | ---: |
+| Existing HDF5 pack, HDF5 chunk lookup | 1 | 6.404 s | 0.476 s |
+| Same HDF5 pack, mapped offset index | 1 | 6.016 s | 0.056 s |
+| Same HDF5 pack, mapped offset index | 4 | 5.810 s | 0.055 s |
+| One flat packet file, mapped index | 4 | 5.485 s | 0.055 s |
+| Eight physical shards, mapped index | 4 | 5.524 s | 0.055 s |
+
+Window size four staged at most **17.6 MiB** of packets from the **1,125.4 MiB** working set. On the existing indexed pack, median worst later-batch wait grew from **0.616 s to 1.982 s**. Every batch matched the source packet bytes in sampler order. The index uses 12 bytes per row, or **2.34 MiB** for 204,573 images. The production loader currently uses HDF5 chunk lookup.
+
+#### End-to-end training
+
 On Linux, run the following commands from the repository root with the source HDD idle. `--evict-subset` requests eviction of the selected image pages. Check the starting residency reported for each trial. An immediate replay can read entirely from the OS page cache.
 
 **Keras CNN.** This comparison requires a TensorFlow GPU environment supporting Keras 2 and channels-first convolution. It reads eight fixed training batches and one held-out batch from the 64×64 file, repeating both passes with each loader. The benchmark compares normalized images, five magnitudes, labels, training and validation metrics, and model weights after eight and sixteen Adam updates.
