@@ -129,13 +129,15 @@ def prepare(path, folder, args):
     print(f"Packed {len(rows)} rows in {elapsed:.3f} s. {sizes}.", flush=True)
 
 
-def image_spans(image, rows):
+def image_spans(image, rows, packet_index=None):
     page = mmap.PAGESIZE
     ranges = []
     offset = image.id.get_offset()
     row_bytes = math.prod(image.shape[1:]) * image.dtype.itemsize
     for row in rows:
-        if offset is None:
+        if packet_index is not None:
+            lo, length = map(int, packet_index[int(row)])
+        elif offset is None:
             info = image.id.get_chunk_info_by_coord((int(row), 0, 0, 0))
             lo, length = info.byte_offset, info.size
         else:
@@ -150,10 +152,14 @@ def image_spans(image, rows):
     return merged
 
 
-def cache_state(path, rows, evict):
-    with h5py.File(path, "r") as f:
-        spans = image_spans(f["image"], rows)
-        fd = f.id.get_vfd_handle()
+def cache_state(path, rows, evict, indexed_pack=False):
+    with path.open("rb", buffering=0) as stream, h5py.File(stream, "r") as f:
+        index = None
+        if indexed_pack:
+            from .index_eval import require_index
+            index = require_index(path, stream, len(f["image"]))
+        spans = image_spans(f["image"], rows, index)
+        fd = stream.fileno()
         if evict:
             for lo, hi in spans:
                 os.posix_fadvise(fd, lo, hi-lo, os.POSIX_FADV_DONTNEED)
@@ -223,11 +229,18 @@ def worker(args):
         if gpu:
             torch.cuda.synchronize()
     decode_gpu = mode == "gpu"
-    decoder = ChunkDecoder(image_shape=args.image_shape) if decode_gpu else None
+    production_pack = family == "packed"
+    decoder = ChunkDecoder(image_shape=args.image_shape) if decode_gpu or production_pack else None
     rows = np.load(args.folder/"rows.npy")
-    path = args.file if family == "source" else args.folder/f"{family}.h5"
+    if production_pack:
+        prepared = json.loads((args.folder / "evaluation.json").read_text())
+        path = Path(prepared["path"])
+        cache_rows = rows if prepared["all_rows"] else np.arange(len(rows))
+    else:
+        path = args.file if family == "source" else args.folder/f"{family}.h5"
+        cache_rows = rows if family == "source" else np.arange(len(rows))
     trace = np.random.default_rng(5898).permutation(len(rows))
-    ids = rows if family == "source" else np.arange(len(rows))
+    ids = rows if family == "source" or production_pack else np.arange(len(rows))
     train_ids, val_ids = np.split(ids[trace], [args.samples])
     config = SimpleNamespace(device=args.device, channels_last=False, lr=1e-4, scheduler=False)
     metrics = {}
@@ -235,12 +248,17 @@ def worker(args):
         if decode_gpu:
             file = stack.enter_context(h5py.File(path, "r"))
         else:
-            ds = HDF5ImageGenerator(str(path), X_key="image", y_key="specz_redshift",
+            ds = HDF5ImageGenerator(str(args.file if production_pack else path), X_key="image", y_key="specz_redshift",
                                     shuffle=False, scaler=False, labels_encoding=False)
             if mode != "original":
                 stack.callback(ds.close)
+        if production_pack:
+            from .index_eval import packed_batches
+            production_batches = packed_batches(stack, ds, path, mode, decoder, args.batch_size)
 
         def batches(order):
+            if production_pack:
+                return production_batches(order)
             if decode_gpu:
                 return raw_batches(file, order, args.batch_size)
             options = dict(sampler=order.tolist(), batch_size=args.batch_size, num_workers=0,
@@ -295,7 +313,7 @@ def worker(args):
         for state in ("cold","replay"):
             model, optimizer = new_fit()
             initial_head = model.fc.weight.detach().clone()
-            resident, pages = cache_state(path, ids, evict=state=="cold")
+            resident, pages = cache_state(path, cache_rows, evict=state=="cold", indexed_pack=production_pack)
             if gpu:
                 torch.cuda.reset_peak_memory_stats()
             train, val = TimedBatches(train_ids), TimedBatches(val_ids)
@@ -399,6 +417,11 @@ def main():
     parser.add_argument("--evict-subset", action="store_true", help="request eviction of selected image pages")
     parser.add_argument("--compare-original", action="store_true",
                         help="compare the uploaded four-worker starting code with the current paths")
+    parser.add_argument("--compare-index", action="store_true",
+                        help="compare original raw and production packed CUDA loaders with and without the index")
+    parser.add_argument("--full-pack", action="store_true",
+                        help="use or prepare a persistent full pack for --compare-index (default: private compact pack)")
+    parser.add_argument("--cache-dir", type=Path, help="persistent --full-pack directory on the source HDD")
     parser.add_argument("--worker", help=argparse.SUPPRESS)
     parser.add_argument("--folder", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -412,7 +435,11 @@ def main():
             and args.samples+args.batch_size <= n and args.max_rss_mib > 0 and args.gpu_mib > 0):
         parser.error("Check sample count, batch size, and memory limits against source length.")
     check_limits(n, row_bytes, args.batch_size, args.loader_mib)
-    if args.compare_original:
+    if args.compare_index and (args.compare_original or args.device != "cuda"):
+        parser.error("--compare-index requires CUDA and performs its own original-loader comparison.")
+    if (args.full_pack and not args.compare_index) or (args.cache_dir and not args.full_pack):
+        parser.error("--cache-dir requires --full-pack, and --full-pack requires --compare-index.")
+    if args.compare_original or args.compare_index:
         from importlib.util import find_spec
         if find_spec("redshift_estimation.original") is None:
             parser.error("This comparison needs the archive built with --original-dir.")
@@ -443,11 +470,22 @@ def main():
         os.environ["PYTHONPATH"] = os.pathsep.join([libs,os.environ.get("PYTHONPATH","")])
         if args.device == "cuda":
             # A short-lived process checks the GPU before reading scattered source rows.
-            subprocess.run([sys.executable,"-c","import torch; assert torch.cuda.is_available(), "
-                            "'CUDA is unavailable. Use the training environment or --device cpu.'"], check=True)
+            preflight = ("import torch; assert torch.cuda.is_available(), "
+                         "'CUDA is unavailable. Use the training environment or --device cpu.'")
+            if args.compare_index:
+                preflight += ("; print('PyTorch', torch.__version__, 'CUDA', torch.version.cuda, "
+                              "torch.cuda.get_device_name(0), flush=True)")
+            subprocess.run([sys.executable, "-c", preflight], check=True)
         print(f"Source {args.file}\nPrivate same-filesystem scratch {folder}\n"
               f"Training {args.samples} rows, validation {args.batch_size}, batch {args.batch_size}, "
               f"device {args.device}. One pending batch in async modes.", flush=True)
+        if args.compare_index:
+            from .index_eval import evaluate, prepare_evaluation
+            print(f"h5py {h5py.__version__}, HDF5 {h5py.version.hdf5_version}. "
+                  "Residency checks cover selected image pages in the Linux file cache.", flush=True)
+            setup_s = prepare_evaluation(args, folder, n, row_bytes)
+            evaluate(args, folder, setup_s)
+            return
         prepare(args.file, folder, args)
         cases = ["source-sync", "source-window8", "source-ahead", "raw-sync", "raw-ahead",
                  "lz4-sync", "lz4-ahead"]

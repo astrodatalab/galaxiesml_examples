@@ -67,7 +67,8 @@ def main():
         for pkg in ["redshift_estimation","redshift_estimation/pytorch"]:
             app.writestr(pkg+"/__init__.py", "")
         for name in ["training_input_bench.py","bench_chunk_gpu.py","bench_bitshuffle.cu","chunk_ptx.py",
-                     "bitshuffle_layout.py","hdd_memory.py","pytorch/data_manage.py","pytorch/hdf5_training.py",
+                     "bitshuffle_layout.py","hdd_memory.py","index_eval.py","packed_index.py","pack_hdf5.py",
+                     "hdf5_cache.py","hdf5_linux.py","pytorch/packed_loader.py","pytorch/data_manage.py","pytorch/hdf5_training.py",
                      "pytorch/hdd_window.py","pytorch/utils.py"]:
             app.write(ROOT/"redshift_estimation"/name, "redshift_estimation/"+name)
         app.writestr("redshift_estimation/bench_bitshuffle.ptx", compile_ptx(args.nvrtc))

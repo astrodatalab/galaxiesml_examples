@@ -4,6 +4,19 @@ from redshift_estimation.training_input_bench import prefetched, check_limits
 
 
 class TrainingBenchmarkTest(unittest.TestCase):
+    def test_index_comparison_withholds_cold_speedup_when_one_round_has_resident_pages(self):
+        from redshift_estimation.index_eval import comparison
+
+        def record(seconds, resident):
+            return {"cold": {"total_s": seconds, "resident": resident, "pages": 10}}
+        rounds = [
+            {"source-original": record(10, 0), "packed-indexed": record(4, 0)},
+            {"source-original": record(12, 0), "packed-indexed": record(6, 0)},
+        ]
+        self.assertEqual(comparison(rounds, "source-original", "packed-indexed", "cold"), (11, 5))
+        rounds[1]["packed-indexed"]["cold"]["resident"] = 1
+        self.assertIsNone(comparison(rounds, "source-original", "packed-indexed", "cold"))
+
     def test_127_benchmark_selects_pages_using_full_rows(self):
         import h5py
         import mmap

@@ -135,11 +135,29 @@ python -u galaxies_hdd_train.pyz --file /path/to/training.hdf5 --evict-subset
 
 Use `--scratch-dir` for a writable directory on the source filesystem. To compare with a separate copy of the starting PyTorch implementation, pass `--original-dir` to the builder with the directory containing its `data_manage.py`, `hdf5_training.py` and `utils.py`, then pass `--compare-original` to the archive.
 
+For the original raw loader versus the current indexed loader, build the archive with `--original-dir` and run:
+
+```bash
+python3 -u galaxies_hdd_train.pyz --evict-subset --compare-index --full-pack
+```
+
+This evaluation runs two rounds in opposite order. The original four-worker loader, the production CUDA loader with HDF5 chunk lookup, and the same loader with the mapped index train and validate on the same rows. Both packed arms use the same pack. The report gives preparation time, cold and replay train-plus-validation times, seconds saved, and throughput. Cache checks cover selected image pages. Full packs persist on the source filesystem and can be reused. Use `--cache-dir` for an existing or writable full-pack directory. Omit `--full-pack` for a smaller trial that builds a temporary compact pack of the selected rows.
+
 For a 127×127 file, start the probe with `--batch-size 64` to fit the default 384 MiB loader budget. The probe calculates its page ranges, disk and memory estimates from the input dimensions.
 
-On the same HDD with PyTorch 2.3.1, a matched trial used 2,048 training images, 256 held-out images and eight Adam updates. The original four-worker loader took **11.509 s** cold and **0.755 s** on replay. The packed LZ4/GPU benchmark took **3.759 s** and **0.205 s**, with identical inputs, losses and final model state. Creating the packed copy took **14.308 s**, making the first cold run **18.067 s** including preparation. The current single-reader source path took **14.082 s** cold and **0.323 s** on replay. These comparisons measure a fixed subset and ordering.
+**Aurora PyTorch ResNet18, sparse batches from a full 64×64 pack.** On Aurora's single Seagate SATA HDD (`/data`, ext4) and RTX A6000, the benchmark packed all 204,573 images in the 64×64 training file. Preparation took **190.540 s** including index setup. The persistent pack occupied **13,966.54 MiB** and its index **2.341 MiB**. Each timed pass sampled 2,048 training images and 256 held-out images from that file (batch size 256, eight Adam updates). The table gives medians from two rounds in opposite order, using PyTorch 2.3.1, CUDA 12.1, h5py 3.11.0 and HDF5 1.14.2.
 
-Those cold timings used compact packs of the selected rows. A sparse sample from a full pack can still incur HDD seeks. On a Windows HDD mounted in WSL2, the regular trainer prepared 2,045 training and 409 validation rows in 24.3 s including setup, then reused both packs in 0.056 s in the same process. Second-epoch training and validation took 1.013 s with reused packs and 0.919 s with four raw workers. Both paths matched losses and model weights across two epochs. Host cache residency was uncontrolled in this desktop comparison.
+| Input path | Cold train + validation | Cached replay | Cold first update | Training images/s, cold / replay |
+| --- | ---: | ---: | ---: | ---: |
+| Original raw HDF5, four workers | **11.397 s** | 0.706 s | 4.583 s | 222 / 4,498 |
+| Full LZ4 pack, HDF5 chunk lookup | 36.938 s | 23.448 s | 6.666 s | 62 / 98 |
+| Same full LZ4 pack, mapped index | 13.584 s | **0.220 s** | **1.501 s** | 169 / 10,099 |
+
+Changing only the packet lookup made the packed pass **2.72× faster cold** and **106.56× faster on replay**. Against the original raw loader, the indexed pass took **19.2% longer cold** and ran **3.21× faster on replay**. It read fewer bytes cold (166.0 vs 188.9 MiB) but spent more training time waiting for input (11.937 vs 8.967 s). The index locates each packet directly. Randomly sampled packets still occupy scattered positions in the full pack. All trials matched batch contents, order, losses, update counts and final weights. Cold passes began with zero selected image pages resident in the Linux file cache. Replays began with all selected pages resident and recorded zero storage reads. A full shuffled epoch on this pack remains unmeasured.
+
+**Aurora, compact 64×64 subset on the same HDD.** An earlier trial packed only the 2,304 selected rows together. The original four-worker loader took **11.509 s** cold and **0.755 s** on replay. The packed LZ4/GPU benchmark took **3.759 s** and **0.205 s**, with identical inputs, losses and final model state. Creating this compact copy took **14.308 s**, making the first cold run **18.067 s** including preparation. The current single-reader source path took **14.082 s** cold and **0.323 s** on replay.
+
+**Local desktop, G: HDD and RTX 3090 under WSL2.** The regular trainer prepared 2,045 training and 409 validation rows in 24.3 s including setup, then reused both packs in 0.056 s in the same process. Second-epoch training and validation took 1.013 s with reused packs and 0.919 s with four raw workers. Both paths matched losses and model weights across two epochs. Host cache residency was uncontrolled in this desktop comparison.
 
 ### PyTorch CUDA training options
 
