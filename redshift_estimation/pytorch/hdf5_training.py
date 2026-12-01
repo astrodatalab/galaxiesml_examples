@@ -2,8 +2,11 @@
 
 import logging
 import random
+import sys
+import warnings
 from contextlib import ExitStack
 
+import h5py
 import numpy as np
 import torch
 import torch.nn as nn
@@ -38,7 +41,7 @@ def get_dataset_name(dataset_number):
     return dataset_names[dataset_number]
 
 
-def create_datasets(args, *, fraction=1.0):
+def create_datasets(args, *, fraction=1.0, warm_cache=True):
     """Select the train and validation rows before warming the training working set."""
     galaxiesml_training_path = f'/data/HSC/HSC_v6/step2A/{args.image_size}x{args.image_size}/5x{args.image_size}x{args.image_size}_training.hdf5'
     galaxiesml_validation_path = f'/data/HSC/HSC_v6/step2A/{args.image_size}x{args.image_size}/5x{args.image_size}x{args.image_size}_validation.hdf5'
@@ -81,7 +84,7 @@ def create_datasets(args, *, fraction=1.0):
     )
     train = subsample_dataset(train_dataset, fraction, seed=GLOBAL_SEED)
     validation = subsample_dataset(val_dataset, fraction, seed=GLOBAL_SEED + 1)
-    if getattr(args, "warm_hdd_cache", False):
+    if warm_cache and getattr(args, "warm_hdd_cache", False):
         warm_training_images(train, getattr(args, "hdd_cache_budget_mib", None))
     return train, validation
 
@@ -100,6 +103,50 @@ def subsample_dataset(dataset, fraction, seed=GLOBAL_SEED):
     rng = np.random.default_rng(seed)
     indices = rng.choice(len(dataset), size=subset_size, replace=False)
     return torch.utils.data.Subset(dataset, indices)
+
+
+def _packed_cuda_loaders(args, datasets):
+    """Prepare supported splits before the first update, sharing one CUDA decoder."""
+    mode = getattr(args, "hdf5_input", "auto")
+    if mode not in ("auto", "raw"):
+        raise ValueError("hdf5_input must be 'auto' or 'raw'")
+    device = torch.device(getattr(args, "device", "cpu"))
+    loaders = [None, None]
+    if (mode == "raw" or device.type != "cuda" or sys.platform != "linux"
+            or not torch.cuda.is_available()):
+        return loaders
+
+    from ..bench_chunk_gpu import ChunkDecoder
+    from ..pack_hdf5 import prepare_packed, supports_packing
+    from .packed_loader import PackedCUDADataLoader
+
+    decoder = None
+    for split, dataset in enumerate(datasets):
+        base = dataset.dataset if isinstance(dataset, torch.utils.data.Subset) else dataset
+        if not len(dataset) or not supports_packing(base.src):
+            continue
+        with h5py.File(base.src, "r") as file:
+            label = file[base.y_key]
+            if label.shape not in ((len(base),), (len(base), 1)) or label.dtype.kind not in "fiu":
+                continue
+        if decoder is None:
+            try:
+                decoder = ChunkDecoder(device)
+            except (OSError, RuntimeError, ImportError) as error:
+                warnings.warn(f"CUDA LZ4 decoder unavailable; reading source HDF5: {error}",
+                              RuntimeWarning, stacklevel=2)
+                break
+        rows = base._indices[dataset.indices] if dataset is not base else None
+        try:
+            packed = prepare_packed(base.src, rows=rows,
+                                    cache_dir=getattr(args, "packed_cache_dir", None))
+        except (ImportError, OSError) as error:
+            warnings.warn(f"Could not prepare {base.src}; reading source HDF5: {error}",
+                          RuntimeWarning, stacklevel=2)
+            continue
+        loaders[split] = PackedCUDADataLoader(dataset, packed, decoder, shuffle=(split == 0),
+                                              batch_size=args.batch_size)
+    return loaders
 
 
 def get_dataloaders(args):
@@ -128,15 +175,20 @@ def get_dataloaders(args):
     if context is not None:
         loader_options["multiprocessing_context"] = context
 
-    train_dataset, val_dataset = create_datasets(args, fraction=args.data_fraction)
+    train_dataset, val_dataset = create_datasets(args, fraction=args.data_fraction, warm_cache=False)
+    train_loader, val_loader = _packed_cuda_loaders(args, (train_dataset, val_dataset))
 
-    if window > 1:
-        train_loader = HDDWindowDataLoader(train_dataset, shuffle=True, hdd_window_batches=int(window),
-                                           hdd_window_mib=getattr(args, "hdd_window_mib", 160),
-                                           **loader_options)
-    else:
-        train_loader = DataLoader(train_dataset, shuffle=True, **loader_options)
-    val_loader = DataLoader(val_dataset, shuffle=False, **loader_options)
+    if train_loader is None:
+        if getattr(args, "warm_hdd_cache", False):
+            warm_training_images(train_dataset, getattr(args, "hdd_cache_budget_mib", None))
+        if window > 1:
+            train_loader = HDDWindowDataLoader(train_dataset, shuffle=True, hdd_window_batches=int(window),
+                                               hdd_window_mib=getattr(args, "hdd_window_mib", 160),
+                                               **loader_options)
+        else:
+            train_loader = DataLoader(train_dataset, shuffle=True, **loader_options)
+    if val_loader is None:
+        val_loader = DataLoader(val_dataset, shuffle=False, **loader_options)
     return train_loader, val_loader
 
 

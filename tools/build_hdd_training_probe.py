@@ -3,6 +3,7 @@ import argparse
 import ast
 import ctypes as C
 from pathlib import Path
+import sys
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -20,28 +21,11 @@ main()
 
 
 def compile_ptx(library):
-    nvrtc = C.CDLL(str(library))
-    program = C.c_void_p()
-    src = (ROOT/"redshift_estimation/bench_bitshuffle.cu").read_bytes()
-    if nvrtc.nvrtcCreateProgram(C.byref(program), src, b"bench.cu", 0, None, None):
-        raise RuntimeError("nvrtcCreateProgram failed")
-    try:
-        opts = (C.c_char_p*1)(b"--gpu-architecture=compute_70")
-        if nvrtc.nvrtcCompileProgram(program, 1, opts):
-            size = C.c_size_t()
-            nvrtc.nvrtcGetProgramLogSize(program, C.byref(size))
-            log = C.create_string_buffer(size.value)
-            nvrtc.nvrtcGetProgramLog(program, log)
-            raise RuntimeError(log.value.decode())
-        size = C.c_size_t()
-        if nvrtc.nvrtcGetPTXSize(program, C.byref(size)):
-            raise RuntimeError("nvrtcGetPTXSize failed")
-        text = C.create_string_buffer(size.value)
-        if nvrtc.nvrtcGetPTX(program, text):
-            raise RuntimeError("nvrtcGetPTX failed")
-        return text.value
-    finally:
-        nvrtc.nvrtcDestroyProgram(C.byref(program))
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from redshift_estimation.chunk_ptx import compile_ptx as compile_source
+    source = (ROOT / "redshift_estimation/bench_bitshuffle.cu").read_bytes()
+    return compile_source(C.CDLL(str(library)), source, b"compute_70")
 
 
 def add_original(app, folder):
@@ -82,7 +66,7 @@ def main():
         app.writestr("__main__.py", LAUNCHER)
         for pkg in ["redshift_estimation","redshift_estimation/pytorch"]:
             app.writestr(pkg+"/__init__.py", "")
-        for name in ["training_input_bench.py","bench_chunk_gpu.py","bench_bitshuffle.cu",
+        for name in ["training_input_bench.py","bench_chunk_gpu.py","bench_bitshuffle.cu","chunk_ptx.py",
                      "hdd_memory.py","pytorch/data_manage.py","pytorch/hdf5_training.py",
                      "pytorch/hdd_window.py","pytorch/utils.py"]:
             app.write(ROOT/"redshift_estimation"/name, "redshift_estimation/"+name)

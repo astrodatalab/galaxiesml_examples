@@ -32,14 +32,26 @@ if __name__ == "__main__":
 
 ### Tuning PyTorch input on Linux
 
-Set the options on the same argument object passed to `get_dataloaders` or `train`. Point both paths at the mounted dataset directory.
+Set the options on the argument object passed to `get_dataloaders` or `train`. On Linux, a CUDA training device selects automatic Bitshuffle + LZ4 packing for local five-band 64×64 little-endian float32 images with scalar labels. The loader prepares training and validation images before the first update, then decodes each batch on the selected GPU. Labels come from the original file. Lossless packs can be shared across runs.
 
 ```python
+args.device = "cuda"
 args.train_path = "/mnt/raid/galaxies/5x64x64_training_with_morphology.hdf5"
 args.validation_path = "/mnt/raid/galaxies/5x64x64_validation_with_morphology.hdf5"
-args.num_workers = 4
-args.prefetch_factor = 2
 ```
+
+**Prepare ahead of time.** Install `hdf5plugin` in the environment that builds the packs. The workstation or job that builds them can use a CPU. Run the following once per pair of source files on the training host. GPU decoding from a checkout uses the CUDA driver and NVRTC.
+
+```bash
+python -m pip install hdf5plugin
+python -m redshift_estimation.pack_hdf5 \
+    /mnt/raid/galaxies/5x64x64_training_with_morphology.hdf5 \
+    /mnt/raid/galaxies/5x64x64_validation_with_morphology.hdf5
+```
+
+The packer writes image files under `.galaxiesml-packed` beside each source. Keep passing the **original paths** to the trainer so it can locate labels and match each pack to its source. For a different writable HDD directory, pass `--cache-dir /path/to/packs` to the preparation command and set `args.packed_cache_dir` to the same path during training. A full pack serves any subset. Without a full pack, a fractional training run packs only its selected rows. A changed source file gets a new cache identity. Reserve space for both the sources and the persistent packs.
+
+**Use raw input.** Set `args.hdf5_input = "raw"` to bypass packing and stream directly from HDF5. CPU, native Windows, and 127×127 runs also use the ordinary loader. If CUDA decoding or writing the pack is unavailable during automatic setup, the trainer can fall back to source reads. The following worker and warm-up settings apply to that raw path. The packed loader reads ahead by one batch.
 
 `prefetch_factor` is the number of batches queued **per worker**. At batch size 256, four workers with two batches each can queue about 160 MiB of 64×64 float32 images or 630 MiB at 127×127, plus labels and working buffers. In a container, check available shared memory with `df -h /dev/shm`. To select a process start method explicitly, set `args.multiprocessing_context = "forkserver"` inside the main guard. Omit both worker-only options when using `num_workers=0`.
 
@@ -74,7 +86,7 @@ python -m redshift_estimation.benchmark_keras_hdd --file /path/to/training.hdf5 
 
 In a matched run on a single SATA HDD with an RTX A6000, TensorFlow 2.11 and batch size 256, the first training and validation pass took **4.931 s → 3.981 s** and storage reads fell **418.3 → 189.9 MiB**. The replay took **0.556 s → 0.493 s**, with zero storage reads in both cases. All compared values matched. The timings include Keras first-fit overhead.
 
-**PyTorch ResNet18.** The experimental benchmark compares the ordinary HDF5 source with a private packed copy of the same subset on the same filesystem. It supports raw chunks, lossless Bitshuffle + LZ4, CPU or CUDA decoding, and a one-batch prefetch queue. Packing and training times are reported separately. These modes are available in the benchmark archive. The regular trainer reads the user's HDF5 file.
+**PyTorch ResNet18.** The benchmark compares the ordinary HDF5 source with a private packed copy of the same subset on the same filesystem. It supports raw chunks, lossless Bitshuffle + LZ4, CPU or CUDA decoding, and a one-batch prefetch queue. Packing and training times are reported separately. The benchmark discards its private pack at exit. The regular CUDA trainer uses the persistent packs described above.
 
 Build the archive with Python, a Linux x86-64 hdf5plugin wheel compatible with the training environment, the CUDA NVRTC library, and the torchvision source directory and license. For example, set the four uppercase shell variables below to their respective paths. The tested codec wheel was hdf5plugin 5.1.0.
 
@@ -88,6 +100,8 @@ python -u galaxies_hdd_train.pyz --file /path/to/training.hdf5 --evict-subset
 Use `--scratch-dir` for a writable directory on the source filesystem. To compare with a separate copy of the starting PyTorch implementation, pass `--original-dir` to the builder with the directory containing its `data_manage.py`, `hdf5_training.py` and `utils.py`, then pass `--compare-original` to the archive.
 
 On the same HDD with PyTorch 2.3.1, a matched trial used 2,048 training images, 256 held-out images and eight Adam updates. The original four-worker loader took **11.509 s** cold and **0.755 s** on replay. The packed LZ4/GPU benchmark took **3.759 s** and **0.205 s**, with identical inputs, losses and final model state. Creating the packed copy took **14.308 s**, making the first cold run **18.067 s** including preparation. The current single-reader source path took **14.082 s** cold and **0.323 s** on replay. These comparisons measure a fixed subset and ordering.
+
+Those cold timings used compact packs of the selected rows. A sparse sample from a full pack can still incur HDD seeks. On a Windows HDD mounted in WSL2, the regular trainer prepared 2,045 training and 409 validation rows in 24.3 s including setup, then reused both packs in 0.056 s in the same process. Second-epoch training and validation took 1.013 s with reused packs and 0.919 s with four raw workers. Both paths matched losses and model weights across two epochs. Host cache residency was uncontrolled in this desktop comparison.
 
 ### PyTorch CUDA training options
 
