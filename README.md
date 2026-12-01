@@ -65,7 +65,7 @@ Preparation also writes a small `.h5.idx` file beside each pack. The CUDA loader
 
 On a Linux block device reported as rotational, the indexed loader reads the first four runs of a scattered batch serially. If those reads reach storage, up to eight workers read the remaining runs by file offset. Each worker holds at most 4 MiB of compressed data and copies packets into their original batch positions. Cached batches, dense reads and filesystems with unknown drive type use the serial path. This is automatic for both supported image sizes.
 
-Set `args.packed_decode_overlap = True` to decode one batch ahead while the GPU trains on the current batch. Training and validation reuse one CUDA stream across epochs. This is optional and uses additional GPU memory. On Aurora, a separate warm 64×64 test took 0.209 s for training plus validation with overlap enabled and 0.223 s with it disabled. Both matched the original training results across 24 updates, and PyTorch reserved 38 MiB more GPU memory with overlap.
+Packed CUDA training decodes one batch ahead by default. Training and validation reuse one CUDA stream across epochs. Set `args.packed_decode_overlap = False` to decode on the training stream and reduce GPU memory use. In Aurora's four-reader test, overlap cut warm training plus validation from 0.223 s to 0.209 s (6.3% less time) and used 38 MiB more reserved GPU memory. The original raw loader took 0.736 s on the same trace. Losses and model weights matched across 24 updates.
 
 **Use raw input.** Set `args.hdf5_input = "raw"` to bypass packing and stream directly from HDF5. CPU and native Windows runs also use the ordinary loader. If CUDA decoding or writing the pack is unavailable during automatic setup, the trainer can fall back to source reads. The following worker and warm-up settings apply to that raw path. The packed loader reads ahead by one batch.
 
@@ -161,7 +161,7 @@ python tools/build_hdd_training_probe.py --output galaxies_hdd_train.pyz \
     --torchvision-root "$TORCHVISION_ROOT" --torchvision-license "$TORCHVISION_LICENSE"
 ```
 
-Use `--scratch-dir` for a writable directory on the source filesystem. For the baseline and current loader, compare `source-original` and `packed-adaptive` in the report.
+Use `--scratch-dir` for a writable directory on the source filesystem. Compare `source-original` and `packed-adaptive` for the baseline and the current default, which combines adaptive HDD reads with CUDA decode overlap.
 
 ```bash
 python3 -u galaxies_hdd_train.pyz --file /path/to/training.hdf5 --evict-subset --compare-reads --full-pack
@@ -177,14 +177,18 @@ For a 127×127 file, start the probe with `--batch-size 64` to fit the default 3
 
 The Keras baseline is the original HDF5 generator from upstream `main` at `c3b633b`. The PyTorch ResNet18 example was supplied separately. Its baseline is the original four-worker raw HDF5 loader and training functions from that upload. Each comparison uses the same model, rows, batch order and update count within its framework. [Upstream redshift examples](https://github.com/astrodatalab/galaxiesml_examples/tree/c3b633bd8826d19a171a3b1435b41e5c646e80a9/redshift_estimation)
 
-**Training plus validation, before and after.** Each pass used 2,048 training images and 256 held-out images at 64×64. PyTorch sampled from the full 204,573-image training file with the LZ4 pack prepared. Keras read ordinary HDF5 in both cases.
+**Training plus validation, before and after.** Each pass used 2,048 training images and 256 held-out images at 64×64. Aurora sampled from the 204,573-image source. The local test sampled from a private 32,768-image copy on the G: HDD. PyTorch used a prepared pack for the optimized runs. Keras read ordinary HDF5 in both cases.
 
-| System and model | Cold baseline | Cold current | Warm baseline | Warm current |
+| System and configuration | Cold baseline → optimized | Cold time saved | Cached baseline → optimized | Cached time saved |
 | --- | ---: | ---: | ---: | ---: |
-| Aurora, Seagate HDD + RTX A6000, Keras CNN | 3.930 s | **3.875 s** | 0.515 s | **0.449 s** |
-| Aurora, Seagate HDD + RTX A6000, PyTorch ResNet18 | 11.454 s | **6.427 s** | 0.777 s | **0.226 s** |
+| Local G: HDD + RTX 3090, PyTorch default (eight reads and overlap) | 15.754 → 8.865 s | 43.7% | 0.783 → 0.273 s | 65.1% |
+| Aurora Seagate HDD + RTX A6000, PyTorch eight reads, overlap off | 11.454 → 6.427 s | 43.9% | 0.777 → 0.226 s | 70.9% |
+| Aurora, PyTorch four reads, overlap on | 11.095 → 7.487 s | 32.5% | 0.736 → 0.209 s | 71.6% |
+| Aurora, Keras CNN, deterministic graph | 3.930 → 3.875 s | 1.4% | 0.515 → 0.449 s | 12.8% |
 
-**Aurora PyTorch training metrics.** One step updates 256 images. Rates and step times include waiting for input and exclude validation.
+On the local HDD, the combined default increased training throughput from 156 to 260 images/s cold (+66.7%) and 3,992 to 8,187 images/s warm (+105.1%). Mean time per optimizer update fell from 1,641 to 984 ms cold and from 64.3 to 31.3 ms warm. The two rounds ran in opposite order under WSL2 with PyTorch 2.5.1. Both rounds matched the original batches, losses, update counts and final weights. Windows physical-disk counters recorded 171.5 MiB read per optimized cold pass and zero on replay.
+
+**Aurora PyTorch training metrics from the eight-reader trial.** One step updates 256 images. Rates and step times include waiting for input and exclude validation.
 
 | Metric | Original four-worker loader | Current adaptive indexed loader |
 | --- | ---: | ---: |
@@ -194,7 +198,7 @@ The Keras baseline is the original HDF5 generator from upstream `main` at `c3b63
 | Cold ms/update | 1,155.4 | **713.3** |
 | Warm ms/update | 63.2 | **26.0** |
 
-Aurora ran PyTorch 2.3.1 with eager ResNet18. The medians cover two rounds in opposite order, each starting with zero selected image pages resident and followed by a cached replay. Keras used its deterministic TensorFlow 2.11 graph. Its cold timing includes first-fit overhead and its warm figure is the median of the next two passes.
+Aurora ran PyTorch 2.3.1 with eager ResNet18. The eight-reader trial reports medians of two rounds in opposite order, each starting with zero selected image pages resident and followed by a cached replay. The overlap trial used four readers and reports the first epoch and the median of the next two. Keras used its deterministic TensorFlow 2.11 graph. Its cold timing includes first-fit overhead and its warm figure is the median of the next two passes.
 
 Cold reads on Aurora fell from 201.6 to 187.4 MiB for Keras and from 188.9 to 166.0 MiB for PyTorch. The PyTorch times exclude the one-time full pack and index build, which previously took 190.54 s for the 64×64 training split. Reopening them took 0.004 s. Each framework matched its baseline's losses and final weights in these tests. Full shuffled epoch timing remains unmeasured.
 

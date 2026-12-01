@@ -291,7 +291,9 @@ def worker(args):
                     for batch in source:
                         self.waits.append(monotonic()-last)
                         yield decoder(batch) if decode_gpu else batch
-                        sync()  # bound queued device work and measure the completed update
+                        if gpu:
+                            # Time this update without charging the next batch's decode to it.
+                            torch.cuda.current_stream().synchronize()
                         self.steps += 1
                         if self.steps == 1:
                             self.first_done = monotonic()-start

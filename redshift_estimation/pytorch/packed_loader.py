@@ -20,6 +20,7 @@ from ..packed_index import mapped_packet_index
 _READ_BYTES = 4 * 1024**2
 _READ_DEPTH = 8
 _MAP_CACHE_BYTES = 8 * 1024**2
+_AUTO_STREAM = object()
 
 
 def _physical_rows(dataset, indices):
@@ -251,9 +252,9 @@ def _overlap_decode(source, stream):
 
 
 class PackedCUDADataLoader(DataLoader):
-    """Prefetch compressed rows and optionally overlap CUDA decode with training."""
+    """Overlap CUDA decoding by default. Pass a shared stream, or None for serial decoding."""
 
-    def __init__(self, dataset, packed_path, decoder, *, shuffle, batch_size, decode_stream=None):
+    def __init__(self, dataset, packed_path, decoder, *, shuffle, batch_size, decode_stream=_AUTO_STREAM):
         # RandomSampler rejects zero-length splits. A sequential sampler is empty too.
         super().__init__(dataset, shuffle=shuffle and len(dataset) > 0,
                          batch_size=batch_size, num_workers=0, pin_memory=True)
@@ -267,6 +268,10 @@ class PackedCUDADataLoader(DataLoader):
         self.base = base
         self.packed_path = packed_path
         self.decoder = decoder
+        if decode_stream is _AUTO_STREAM:
+            device = getattr(decoder, "device", None)
+            decode_stream = (torch.cuda.Stream(device=device)
+                             if device is not None and torch.device(device).type == "cuda" else None)
         self.decode_stream = decode_stream
 
     def __iter__(self):

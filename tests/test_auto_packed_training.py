@@ -47,13 +47,13 @@ requires_cuda_packing = pytest.mark.skipif(
 
 @requires_cuda_packing
 @pytest.mark.parametrize("size", [64, 127])
-@pytest.mark.parametrize("overlap", [False, True])
+@pytest.mark.parametrize("overlap", [True, False], ids=["default-overlap", "overlap-disabled"])
 def test_training_packs_reuses_and_matches_raw_updates(tmp_path, size, overlap):
     from redshift_estimation.pytorch.packed_loader import PackedCUDADataLoader
 
     args = make_args(tmp_path, size)
-    if overlap:
-        args.packed_decode_overlap = True
+    if not overlap:
+        args.packed_decode_overlap = False
     def run():
         training.set_seed(194)
         model = torch.nn.Sequential(torch.nn.AdaptiveAvgPool2d(1), torch.nn.Flatten(),
@@ -85,9 +85,29 @@ def test_training_packs_reuses_and_matches_raw_updates(tmp_path, size, overlap):
 
 
 @requires_cuda_packing
+def test_direct_packed_loader_defaults_to_overlap_and_accepts_serial_decode(tmp_path):
+    from redshift_estimation.pytorch.packed_loader import PackedCUDADataLoader
+
+    _, val = training.get_dataloaders(make_args(tmp_path))
+    def check_loader(**options):
+        loader = PackedCUDADataLoader(val.dataset, val.packed_path, val.decoder,
+                                      shuffle=False, batch_size=3, **options)
+        epoch = iter(loader)
+        try:
+            images, labels = next(epoch)
+            return loader.decode_stream, images.cpu(), labels
+        finally:
+            epoch.close()
+
+    stream, images, labels = check_loader()
+    serial, reference, expected_labels = check_loader(decode_stream=None)
+    assert stream.device == val.decoder.device and serial is None
+    assert torch.equal(images, reference) and torch.equal(labels, expected_labels)
+
+
+@requires_cuda_packing
 def test_overlapping_decode_propagates_errors_before_yielding_the_batch(tmp_path):
     args = make_args(tmp_path)
-    args.packed_decode_overlap = True
     _, val = training.get_dataloaders(args)
     decoder = val.decoder
     streams = []

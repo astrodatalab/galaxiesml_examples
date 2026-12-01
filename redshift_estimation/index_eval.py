@@ -61,16 +61,20 @@ def prepare_evaluation(args, folder, n, row_bytes):
 
 
 def packed_batches(stack: ExitStack, dataset, pack, mode, decoder, batch_size, counters):
-    """Vary just the lookup or the read scheduler on the same pack."""
+    """Run the serial comparison readers or the default packed CUDA pipeline."""
     from unittest.mock import patch
+    import torch
     from torch.utils.data import Subset
     from .pytorch import packed_loader
 
     lookup = (lambda path, stream, count: None) if mode == "hdf5" else require_index
     stack.enter_context(patch.object(packed_loader, "mapped_packet_index", lookup))
+    decode_stream = None
     if mode != "adaptive":
         stack.enter_context(patch.object(packed_loader, "_rotational_file", return_value=False))
     else:
+        # Match training: reuse one decode stream across both splits and all passes.
+        decode_stream = torch.cuda.Stream(device=decoder.device)
         concurrent_read = packed_loader._read_concurrently
 
         def count_dispatch(pool, runs, read_at):
@@ -81,7 +85,8 @@ def packed_batches(stack: ExitStack, dataset, pack, mode, decoder, batch_size, c
 
     def batches(order):
         return packed_loader.PackedCUDADataLoader(
-            Subset(dataset, order), pack, decoder, shuffle=False, batch_size=batch_size)
+            Subset(dataset, order), pack, decoder, shuffle=False, batch_size=batch_size,
+            decode_stream=decode_stream)
     return batches
 
 
