@@ -105,6 +105,18 @@ class PackedLoaderTests(unittest.TestCase):
         self.assertEqual([labels.tolist() for _, labels in batches],
                          [[8.375, 8.375, 10.375], [4.375, 1.375]])
 
+    def test_indexed_reader_uses_physical_packet_positions_and_preserves_repeated_rows(self):
+        from redshift_estimation.pack_hdf5 import prepare_packed
+        from redshift_estimation.pytorch import packed_loader
+
+        self.pack(rows=[1, 4, 8, 10])
+        self.packed = prepare_packed(self.path, rows=[1, 4, 8, 10])
+        subset = Subset(self.dataset, [2, 2, 4, 0])
+        with patch.object(packed_loader, "_hdf5_location", side_effect=AssertionError("per-row HDF5 lookup")):
+            batches = list(self.loader(subset))
+        self.assertEqual([pixels.tolist() for pixels, _ in batches], [[8, 8, 4], [10]])
+        self.assertEqual([labels.tolist() for _, labels in batches], [[8.375, 8.375, 4.375], [10.375]])
+
     def test_trimmed_generator_permutation_reads_original_physical_labels(self):
         self.pack()
         self.dataset._indices = np.array([8, 10, 8, 3])

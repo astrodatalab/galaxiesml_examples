@@ -60,6 +60,61 @@ def test_only_new_packs_report_work_and_existing_pack_needs_no_codec(source, pac
     assert capsys.readouterr().out == ""
 
 
+def test_new_and_legacy_packs_get_an_index_without_rewriting_pixels(source, packer, monkeypatch):
+    pytest.importorskip("hdf5plugin")
+    pack = packer.prepare_packed(source)
+    index = Path(str(pack) + ".idx")
+    assert index.is_file()
+    expected = index.read_bytes()
+    index.unlink()
+    before = (pack.stat().st_mtime_ns, hashlib.sha256(pack.read_bytes()).digest())
+    monkeypatch.setitem(sys.modules, "hdf5plugin", None)
+    assert packer.prepare_packed(source) == pack
+    assert index.read_bytes() == expected
+    assert (pack.stat().st_mtime_ns, hashlib.sha256(pack.read_bytes()).digest()) == before
+
+
+def test_equal_size_index_corruption_and_foreign_index_are_rejected_and_rebuilt(source, packer):
+    pytest.importorskip("hdf5plugin")
+    from redshift_estimation.packed_index import mapped_packet_index
+
+    full = packer.prepare_packed(source)
+    other = source.with_name("other.h5")
+    other.write_bytes(source.read_bytes())
+    other_pack = packer.prepare_packed(other)
+    index = Path(str(full) + ".idx")
+    expected = index.read_bytes()
+    corrupt = bytearray(expected)
+    corrupt[-12:] = corrupt[-24:-12]
+    for bad in (bytes(corrupt), Path(str(other_pack) + ".idx").read_bytes()):
+        index.write_bytes(bad)
+        with full.open("rb") as stream:
+            assert mapped_packet_index(full, stream, 7) is None
+        assert packer.prepare_packed(source) == full
+        assert index.read_bytes() == expected
+
+
+def test_interrupted_index_build_keeps_existing_pack_usable_and_can_retry(source, packer, monkeypatch):
+    pytest.importorskip("hdf5plugin")
+    from redshift_estimation import packed_index
+
+    pack = packer.prepare_packed(source)
+    index = Path(str(pack) + ".idx")
+    index.unlink()
+    def fail(file, *args):
+        file.write(b"incomplete")
+        raise OSError("index write failed")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(packed_index, "_write_index", fail)
+        with pytest.warns(RuntimeWarning, match="Using HDF5 chunk lookup"):
+            assert packer.prepare_packed(source) == pack
+    assert not index.exists()
+    assert not list(pack.parent.glob("*.partial"))
+    assert packer.prepare_packed(source) == pack
+    assert index.exists()
+
+
 def test_no_image_scan_if_even_chunk_headers_cannot_fit(source, packer, monkeypatch):
     import shutil
 

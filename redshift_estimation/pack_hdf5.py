@@ -17,6 +17,7 @@ import numpy as np
 
 from .hdf5_cache import _row_ranges, _selected_rows
 from .bitshuffle_layout import BLOCK_ELEMENTS, IMAGE_SHAPES, chunk_size_bounds
+from .packed_index import prepare_packet_index
 
 
 _FORMAT = "galaxiesml-bitshuffle-lz4-v1"
@@ -154,13 +155,8 @@ def _write_pack(path, images, signature, rows):
             start = stop
 
 
-def prepare_packed(source, *, rows=None, cache_dir=None):
-    """Return the image pack for physical source rows, reusing a full pack if present.
-
-    A full pack has the root attribute `all_rows=True`. A subset has
-    `all_rows=False` and `source_rows[i]` gives the original index of image i.
-    Labels and other metadata remain in the source file.
-    """
+def _prepare_images(source, *, rows=None, cache_dir=None):
+    """Create or locate the immutable image pack."""
     source = Path(source).resolve(strict=True)
     directory = (Path(cache_dir).resolve() if cache_dir is not None
                  else source.parent / ".galaxiesml-packed")
@@ -225,6 +221,18 @@ def prepare_packed(source, *, rows=None, cache_dir=None):
             mib = target.stat().st_size / 1024**2
             print(f"Prepared {mib:,.1f} MiB in {monotonic() - started:,.2f} seconds.", flush=True)
         return target
+
+
+def prepare_packed(source, *, rows=None, cache_dir=None):
+    """Return the image pack for physical source rows and prepare its packet index.
+
+    A full pack has the root attribute `all_rows=True` and can serve any subset.
+    A subset has `all_rows=False` and `source_rows[i]` gives the original index
+    of packed image i. Labels and other metadata remain in the source file.
+    """
+    pack = _prepare_images(source, rows=rows, cache_dir=cache_dir)
+    prepare_packet_index(pack, _build_lock(pack.parent, pack.stem))
+    return pack
 
 
 def main(argv=None):

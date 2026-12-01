@@ -11,6 +11,7 @@ from torch.utils.data import DataLoader, Subset
 
 from .data_manage import HDF5ImageGenerator, _read_rows
 from ..bitshuffle_layout import chunk_header, chunk_size_bounds
+from ..packed_index import mapped_packet_index
 
 
 _READ_BYTES = 4 * 1024**2
@@ -65,7 +66,14 @@ class _RowMap:
         return positions
 
 
-def _read_packets(images, stream, rows):
+def _hdf5_location(images, row):
+    info = images.id.get_chunk_info_by_coord((row, 0, 0, 0))
+    if info.filter_mask or info.byte_offset is None:
+        raise ValueError(f"Unexpected packed image chunk at row {row}")
+    return info.byte_offset, info.size
+
+
+def _read_packets(images, stream, rows, packet_index=None):
     header = chunk_header(images.shape[1:])
     minimum, maximum = chunk_size_bounds(images.shape[1:])
     # Look up each chunk once, including when a Subset samples a row repeatedly.
@@ -74,12 +82,16 @@ def _read_packets(images, stream, rows):
         positions[int(row)].append(index)
     sizes = np.empty(len(rows), dtype=np.int64)
     chunks = []
-    for row, destinations in positions.items():
-        info = images.id.get_chunk_info_by_coord((row, 0, 0, 0))
-        if info.filter_mask or info.byte_offset is None or not minimum <= info.size <= maximum:
+    if packet_index is None:
+        locations = (_hdf5_location(images, row) for row in positions)
+    else:
+        unique_rows = np.fromiter(positions, dtype=np.intp, count=len(positions))
+        locations = packet_index[unique_rows].tolist()
+    for (row, destinations), (offset, size) in zip(positions.items(), locations):
+        if not minimum <= size <= maximum:
             raise ValueError(f"Unexpected packed image chunk at row {row}")
-        chunks.append((info.byte_offset, info.size, destinations))
-        sizes[destinations] = info.size
+        chunks.append((offset, size, destinations))
+        sizes[destinations] = size
     total = int(sizes.sum())
     if total > np.iinfo(np.int32).max:
         raise ValueError("Packed batch exceeds the decoder's 32-bit offsets. Reduce batch_size.")
@@ -169,6 +181,7 @@ class PackedCUDADataLoader(DataLoader):
             stream = stack.enter_context(open(self.packed_path, "rb", buffering=0))
             packed = stack.enter_context(h5py.File(stream, "r"))
             images = packed["image"]
+            packet_index = mapped_packet_index(self.packed_path, stream, len(images))
             row_map = _RowMap(packed)
             labels = self.base._cached_labels
             if labels is None:
@@ -180,7 +193,7 @@ class PackedCUDADataLoader(DataLoader):
 
             def read(indices):
                 rows = _physical_rows(self.dataset, indices)
-                payload, bounds = _read_packets(images, stream, row_map.locate(rows))
+                payload, bounds = _read_packets(images, stream, row_map.locate(rows), packet_index)
                 if isinstance(labels, np.ndarray):
                     values = labels[rows]
                 else:

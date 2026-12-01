@@ -61,6 +61,8 @@ For 127×127 training, set `args.image_size = 127` and point `args.train_path` a
 
 The packer writes image files under `.galaxiesml-packed` beside each source. Keep passing the **original paths** to the trainer so it can locate labels and match each pack to its source. For a different writable HDD directory, pass `--cache-dir /path/to/packs` to the preparation command and set `args.packed_cache_dir` to the same path during training. A full pack serves any subset. Without a full pack, a fractional training run packs only its selected rows. A changed source file gets a new cache identity. Reserve space for both the sources and the persistent packs.
 
+Preparation also writes a small `.h5.idx` file beside each pack. The CUDA loader memory-maps this table to find compressed packets in sampler order. It uses 12 bytes per packed image plus a 72-byte header. Rerunning preparation or starting CUDA training adds the index to older packs from HDF5 metadata. Images are compressed only once. If an index is unavailable, the reader uses HDF5 chunk lookup. The loader prefetches one compressed batch and uses pinned host tensors for nonblocking transfers to CUDA.
+
 **Use raw input.** Set `args.hdf5_input = "raw"` to bypass packing and stream directly from HDF5. CPU and native Windows runs also use the ordinary loader. If CUDA decoding or writing the pack is unavailable during automatic setup, the trainer can fall back to source reads. The following worker and warm-up settings apply to that raw path. The packed loader reads ahead by one batch.
 
 `prefetch_factor` is the number of batches queued **per worker**. At batch size 256, four workers with two batches each can queue about 160 MiB of 64×64 float32 images or 630 MiB at 127×127, plus labels and working buffers. In a container, check available shared memory with `df -h /dev/shm`. To select a process start method explicitly, set `args.multiprocessing_context = "forkserver"` inside the main guard. Omit both worker-only options when using `num_workers=0`.
@@ -101,7 +103,9 @@ On the **local Windows desktop G: SATA HDD** (WD20EZRZ, h5py 3.11, HDF5 1.12.1),
 | One flat packet file, mapped index | 4 | 5.485 s | 0.055 s |
 | Eight physical shards, mapped index | 4 | 5.524 s | 0.055 s |
 
-Window size four staged at most **17.6 MiB** of packets from the **1,125.4 MiB** working set. On the existing indexed pack, median worst later-batch wait grew from **0.616 s to 1.982 s**. Every batch matched the source packet bytes in sampler order. The index uses 12 bytes per row, or **2.34 MiB** for 204,573 images. The production loader currently uses HDF5 chunk lookup.
+Window size four staged at most **17.6 MiB** of packets from the **1,125.4 MiB** working set. On the existing indexed pack, median worst later-batch wait grew from **0.616 s to 1.982 s**. Every batch matched the source packet bytes in sampler order. The production loader uses the mapped index and one-batch read-ahead.
+
+On the **local RTX 3090 under WSL2**, using the existing full 64×64 packs on the Windows-mounted **G: HDD**, adding the training index took **1.42 s** for 204,573 images (2.34 MiB). Adding the validation index took **0.19 s** for 40,914 images. In a primed ResNet18 comparison, each pass trained on 256 images and validated on 51 at batch size 64. Median train-plus-validation time over two runs per mode was **6.974 s** with per-row HDF5 chunk lookup and **0.258 s** with the mapped index (h5py 3.16, HDF5 2.0). Losses and final model weights matched. These figures reflect metadata access across the WSL2 Windows mount. Aurora's native ext4 filesystem has different lookup costs.
 
 #### End-to-end training
 
