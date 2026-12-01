@@ -7,7 +7,98 @@ The dataset is publicly available on **Zenodo** with the DOI: **[10.5281/zenodo.
 ## Examples
 
 - Redshift estimation - example of redshift estimation using photometry with a fully connected neural network and with images using a convolutional neural network (CNN).
+
+### PyTorch image loading
+
+The PyTorch helpers are in `redshift_estimation/pytorch`. In a PyTorch environment with NumPy, h5py, scikit-learn, and tqdm, the example below reads a five-band training batch. Run it from a script in the repository root. The main guard allows Windows to start DataLoader workers.
+
+```python
+from types import SimpleNamespace
+from redshift_estimation.pytorch.hdf5_training import get_dataloaders
+
+if __name__ == "__main__":
+    args = SimpleNamespace(
+        dataset=1, image_size=64, data_fraction=1.0, batch_size=256, num_workers=4,
+        train_path="E:/Datasets/5x64x64_training_with_morphology.hdf5",
+        validation_path="E:/Datasets/5x64x64_validation_with_morphology.hdf5",
+    )
+    train_loader, val_loader = get_dataloaders(args)
+    images, redshifts = next(iter(train_loader))
+    print(images.shape, redshifts.shape)
+```
+
+`train_one_epoch` and `validate` accept these loaders and a PyTorch model with one output per galaxy. The higher-level `train` helper uses torchvision for its default ResNet18 and MLflow for tracking. The optional transfer-learning and LoRA paths depend on the original project's `transfer.py`.
  
+
+### Tuning PyTorch input on Linux
+
+Set the options on the same argument object passed to `get_dataloaders` or `train`. Point both paths at the mounted dataset directory.
+
+```python
+args.train_path = "/mnt/raid/galaxies/5x64x64_training_with_morphology.hdf5"
+args.validation_path = "/mnt/raid/galaxies/5x64x64_validation_with_morphology.hdf5"
+args.num_workers = 4
+args.prefetch_factor = 2
+```
+
+`prefetch_factor` is the number of batches queued **per worker**. At batch size 256, four workers with two batches each can queue about 160 MiB of 64×64 float32 images or 630 MiB at 127×127, plus labels and working buffers. In a container, check available shared memory with `df -h /dev/shm`. To select a process start method explicitly, set `args.multiprocessing_context = "forkserver"` inside the main guard. Omit both worker-only options when using `num_workers=0`.
+
+On an HDD or RAID mount, compare worker counts 0, 1, 2, and 4 using the same shuffled examples. Record first-batch latency, first-pass and repeat-pass samples/sec, and elapsed training time. A repeat pass can hit the OS or array's SSD cache. On warm WSL2 ext4 storage, the CPU loader processed 27,433 images/s with zero workers and 37,393 with four workers and two prefetched batches per worker. The first batch took 25 ms and 136 ms respectively. Four workers with prefetch depth two is already the PyTorch example's default. A cold HDD can favor fewer workers when concurrent reads increase seeks.
+
+### Reading HDF5 images on an HDD
+
+The Keras CNN shuffles batches of consecutive images. Its loader reads each consecutive batch in one slice, reuses the HDF5 handle within a worker and caches up to 64 MiB of small label and photometry columns per generator. At batch size 256, five float32 bands at 64×64 occupy 20 MiB per batch.
+
+The PyTorch example shuffles individual galaxies. It combines adjacent row reads and returns samples in the sampler's order. For a short shuffled run on one HDD, try `args.num_workers = 0` and `args.hdd_window_batches = 8`. The first batch is read immediately. Subsequent batches within the window are read in file order. Larger windows can increase the wait for the second batch. `args.hdd_window_mib` defaults to 160 MiB of image payload, with a minimum of one batch. Labels, collation, pinning and temporary buffers use additional memory. Custom transforms use a one-batch window to preserve random augmentation order.
+
+For repeated access to a dataset or subset, enable the optional OS page-cache warm-up with `args.warm_hdd_cache = True` in PyTorch or `--warm-hdd-cache` in Keras. Set `args.hdd_cache_budget_mib` or `--hdd-cache-budget-mib` to cap the estimated image footprint. The default budget uses half the available RAM and accounts for visible Linux cgroup v2 limits. A zero budget skips a nonempty scan. If the images exceed the budget, training streams batches immediately. Linux can reclaim pages between runs. The budget excludes kernel read-ahead and model memory.
+
+Run the loader check from a checkout using the framework environment you train in. Add `--warm-cache --warm-fraction 0.01 --hdd-cache-budget-mib 256` to exercise subset warm-up.
+
+```bash
+python -m redshift_estimation.benchmark_hdd --file /path/to/training.hdf5
+```
+
+### Reproducing the training comparisons
+
+On Linux, run the following commands from the repository root with the source HDD idle. `--evict-subset` requests eviction of the selected image pages. Check the starting residency reported for each trial. An immediate replay can read entirely from the OS page cache.
+
+**Keras CNN.** This comparison requires a TensorFlow GPU environment supporting Keras 2 and channels-first convolution. It reads eight fixed training batches and one held-out batch from the 64×64 file, repeating both passes with each loader. The benchmark compares normalized images, five magnitudes, labels, training and validation metrics, and model weights after eight and sixteen Adam updates.
+
+```bash
+baseline=$(mktemp)
+git show c3b633bd8826d19a171a3b1435b41e5c646e80a9:redshift_estimation/DataMakerPlus.py > "$baseline"
+python -m redshift_estimation.benchmark_keras_hdd --file /path/to/training.hdf5 \
+    --baseline-loader "$baseline" --evict-subset
+```
+
+In a matched run on a single SATA HDD with an RTX A6000, TensorFlow 2.11 and batch size 256, the first training and validation pass took **4.931 s → 3.981 s** and storage reads fell **418.3 → 189.9 MiB**. The replay took **0.556 s → 0.493 s**, with zero storage reads in both cases. All compared values matched. The timings include Keras first-fit overhead.
+
+**PyTorch ResNet18.** The experimental benchmark compares the ordinary HDF5 source with a private packed copy of the same subset on the same filesystem. It supports raw chunks, lossless Bitshuffle + LZ4, CPU or CUDA decoding, and a one-batch prefetch queue. Packing and training times are reported separately. These modes are available in the benchmark archive. The regular trainer reads the user's HDF5 file.
+
+Build the archive with Python, a Linux x86-64 hdf5plugin wheel compatible with the training environment, the CUDA NVRTC library, and the torchvision source directory and license. For example, set the four uppercase shell variables below to their respective paths. The tested codec wheel was hdf5plugin 5.1.0.
+
+```bash
+python tools/build_hdd_training_probe.py --output galaxies_hdd_train.pyz \
+    --wheel "$HDF5PLUGIN_WHEEL" --nvrtc "$NVRTC_LIBRARY" \
+    --torchvision-root "$TORCHVISION_ROOT" --torchvision-license "$TORCHVISION_LICENSE"
+python -u galaxies_hdd_train.pyz --file /path/to/training.hdf5 --evict-subset
+```
+
+Use `--scratch-dir` for a writable directory on the source filesystem. To compare with a separate copy of the starting PyTorch implementation, pass `--original-dir` to the builder with the directory containing its `data_manage.py`, `hdf5_training.py` and `utils.py`, then pass `--compare-original` to the archive.
+
+On the same HDD with PyTorch 2.3.1, a matched trial used 2,048 training images, 256 held-out images and eight Adam updates. The original four-worker loader took **11.509 s** cold and **0.755 s** on replay. The packed LZ4/GPU benchmark took **3.759 s** and **0.205 s**, with identical inputs, losses and final model state. Creating the packed copy took **14.308 s**, making the first cold run **18.067 s** including preparation. The current single-reader source path took **14.082 s** cold and **0.323 s** on replay. These comparisons measure a fixed subset and ordering.
+
+### PyTorch CUDA training options
+
+The image trainer supports two FP32 configurations worth timing separately on Linux.
+
+| Configuration on the argument object passed to `train` | What it changes |
+| --- | --- |
+| `args.compile_model = True` | Compiles the model in place with PyTorch's default compiler. The first pass pays compilation overhead. Validation or a different batch shape can trigger another compilation. |
+| `args.channels_last = True`, `args.fused_adam = True`, `args.cudnn_benchmark = True` | Uses channels-last memory for images and convolution weights, PyTorch's fused Adam optimizer, and cuDNN algorithm selection. Input tensors still have logical shape `(N, 5, H, W)`. Each setting is independently selectable. |
+
+All four options default to `False`. On an RTX 3090 with PyTorch 2.5.1 under Ubuntu WSL2, each configuration improved median warm training throughput by about 5% on 64×64 images. The first compiled pass took about 39 seconds, compared with 5 seconds for eager execution. Measure setup and steady-state time separately, and compare validation metrics on your actual training run. Different FP32 kernels can round differently. [PyTorch memory formats](https://docs.pytorch.org/tutorials/intermediate/memory_format_tutorial.html)
 
 # Examples
 - Redshift estimation - example of redshift estimation using photometry with a fully connected neural network and with images using a convolutional neural network (CNN)
@@ -241,12 +332,7 @@ Not like this (Powershell):
 
 # 6. **Configure Training File**
 
-1. Open the train_cnn_v3.py file
-2. Update the dataset paths to where you installed them, for example:
-
-   ![FilePaths](setup_images/image-2.png)
-
-3. Save the file (CTRL + S)
+Place the training, validation, and testing HDF5 splits in one directory. The script defaults to `E:/Datasets`. Use `--data-dir` to select a different directory.
 
 # 7. **Run the Training Script**
 
@@ -257,7 +343,7 @@ Not like this (Powershell):
 
 2. Start training:
    ```
-   python train_cnn_v3.py --image_size 64 --epochs 200 --batch_size 256 --learning_rate 0.0001
+   python train_cnn_v3.py --data-dir "E:/Datasets" --image_size 64 --epochs 200 --batch_size 256 --learning_rate 0.0001
    ```
 
 ### Training Parameters:
@@ -485,24 +571,10 @@ If you just have empty brackets "[ ]" it indicated Cuda has not been successfull
 
 ## Training the CNN
  
- * Now you will need to adjust the paths in the train_cnn_v3.py script to where you have installed the datasets, for example:
+From the repository root, point the Keras training script at the directory containing all three HDF5 splits.
 
- ![Paths](setup_images/Datasets.PNG)
-
-* You can also adjust hyperparameters here if you wish, however this is optional
-
-### Training Parameters:
-- **--image_size**: Set to 64 or 127 depending on the dataset you downloaded
-- **--epochs**: Number of training epochs (default: 200)
-- **--batch_size**: Number of samples per training batch (default: 256)
-- **--learning_rate**: Learning rate for training (default: 0.0001)
-
- * Save the file, then go back to your terminal
- 
- Type:
-
- ```
- python train_cnn_v3.py
+```bash
+python redshift_estimation/train_cnn_v3.py --data-dir /mnt/raid/galaxies --image_size 64
 ```
- 
-Training progress will be displayed in the terminal, including loss values and other metrics. Checkpoints will be saved automatically during training to the specified directory (default:data2/) 
+
+Choose `--image_size 64` or `127` to match the files. The defaults are 200 epochs, batch size 256, learning rate 0.0001, and one loader thread. To try a threaded Keras queue, add `--workers 2 --max-queue-size 2`. Queue size is measured in batches and applies when the worker pool is active. Compare elapsed training time with the one-worker default on the same mount. The script writes checkpoints under `/data2/models/` and TensorBoard logs under `/data2/logs/`.

@@ -1,0 +1,62 @@
+import unittest
+
+from redshift_estimation.training_input_bench import prefetched, check_limits
+
+
+class TrainingBenchmarkTest(unittest.TestCase):
+    def test_zipapp_selects_mkl_layer_before_import_and_passes_it_to_children(self):
+        import os
+        from pathlib import Path
+        import subprocess
+        import sys
+        import tempfile
+        import zipfile
+        from tools.build_hdd_training_probe import LAUNCHER
+
+        stub = (
+            "import os, subprocess, sys\n"
+            "print(os.environ.get('MKL_THREADING_LAYER'), flush=True)\n"
+            "def main():\n"
+            "    subprocess.run([sys.executable, '-c', "
+            "\"import os; print(os.environ.get('MKL_THREADING_LAYER'))\"], check=True)\n"
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            app = Path(folder) / "probe.pyz"
+            with zipfile.ZipFile(app, "w") as bundle:
+                bundle.writestr("__main__.py", LAUNCHER)
+                bundle.writestr("redshift_estimation/__init__.py", "")
+                bundle.writestr("redshift_estimation/training_input_bench.py", stub)
+            for initial, expected in [(None, "GNU"), ("INTEL", "GNU"), ("SEQUENTIAL", "SEQUENTIAL")]:
+                with self.subTest(initial=initial):
+                    env = os.environ.copy()
+                    env.pop("MKL_THREADING_LAYER", None)
+                    if initial:
+                        env["MKL_THREADING_LAYER"] = initial
+                    result = subprocess.check_output([sys.executable, str(app)], env=env, text=True)
+                    self.assertEqual(result.splitlines(), [expected, expected])
+
+    def test_read_ahead_stops_after_one_pending_and_propagates_failure(self):
+        from threading import Event
+        second = Event()
+        consumed = []
+
+        def data():
+            consumed.append(1)
+            yield 1
+            consumed.append(2)
+            second.set()
+            yield 2
+            raise ValueError("reader failed")
+
+        stream = prefetched(iter(data()))
+        self.assertEqual(next(stream), 1)
+        self.assertTrue(second.wait(2))
+        self.assertEqual(consumed, [1, 2])
+        self.assertEqual(next(stream), 2)
+        with self.assertRaisesRegex(ValueError, "reader failed"):
+            next(stream)
+
+    def test_queue_rejects_an_over_budget_batch(self):
+        with self.assertRaisesRegex(ValueError, "loader"):
+            check_limits(204573, 81920, 256, 16)
+        check_limits(204573, 81920, 256, 384)
