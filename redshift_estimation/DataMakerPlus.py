@@ -2,6 +2,7 @@
 from __future__ import absolute_import
 
 import os
+from contextlib import ExitStack
 from threading import Lock
 from typing import Optional
 
@@ -10,6 +11,11 @@ from tensorflow.keras.utils import Sequence
 from tensorflow.keras.utils import to_categorical
 
 import numpy as np
+
+if __package__:
+    from .hdf5_fields import open_field, select_fields
+else:  # train_cnn_v3.py can also run as a standalone script.
+    from hdf5_fields import open_field, select_fields
 
 available_modes = {"train", "test"}
 available_labels_encoding = {"hot", "smooth", False}
@@ -93,6 +99,12 @@ class HDF5DataGenerator(Sequence):
          augmenter=my_augmenter)
     ```
     """
+    @classmethod
+    def from_fields(cls, src, *, input_key="image", target_key="specz_redshift", **options):
+        """Read numeric inputs and targets without image scaling or class encoding."""
+        defaults = dict(shuffle=False, scaler=False, labels_encoding=False)
+        return cls(src, image_key=input_key, y_key=target_key, validate_fields=True, **(defaults | options))
+
     def __init__(
         self,
         src,
@@ -108,6 +120,8 @@ class HDF5DataGenerator(Sequence):
         smooth_factor=0.1,
         augmenter=False,
         mode="train",
+        *,
+        validate_fields=False,
     ):
 
         if mode not in available_modes:
@@ -146,7 +160,14 @@ class HDF5DataGenerator(Sequence):
         self.smooth_factor: float = smooth_factor
 
         with h5.File(self.src, "r") as file:
-            self._num_items = file[self.image_key].shape[0]
+            keys = [image_key] + ([] if numerical_keys is None else list(numerical_keys))
+            if mode == "train":
+                keys.append(y_key)
+            self._row_maps = select_fields(file, *keys, validate=validate_fields)
+            if image_key in self._row_maps:
+                self._num_items = len(self._row_maps[image_key])
+            else:
+                self._num_items = len(file[image_key])
         self._indices = np.arange(self._num_items)
         self._reset_reader()
 
@@ -156,6 +177,7 @@ class HDF5DataGenerator(Sequence):
 
     def _reset_reader(self):
         self._file = None
+        self._files = ExitStack()
         self._datasets = {}
         self._cache_remaining = _AUX_CACHE_BYTES
         self._lock = Lock()
@@ -163,7 +185,7 @@ class HDF5DataGenerator(Sequence):
 
     def __getstate__(self):
         state = self.__dict__.copy()
-        for key in ("_file", "_datasets", "_cache_remaining", "_lock", "_pid"):
+        for key in ("_file", "_files", "_datasets", "_cache_remaining", "_lock", "_pid"):
             del state[key]
         return state
 
@@ -182,16 +204,15 @@ class HDF5DataGenerator(Sequence):
         with self._reader_lock():
             self._datasets.clear()
             self._cache_remaining = _AUX_CACHE_BYTES
-            if self._file is not None:
-                self._file.close()
-                self._file = None
+            self._files.close()
+            self._file = None
 
     def _read_dataset(self, key, selection):
         """Read under the process-local lock, retaining scalar columns that fit."""
         if key not in self._datasets:
             if self._file is None:
-                self._file = h5.File(self.src, "r")
-            dataset = self._file[key]
+                self._file = self._files.enter_context(h5.File(self.src, "r"))
+            dataset = open_field(self._file, key, self._files)
             if (key != self.image_key and dataset.ndim in (1, 2)
                     and dataset.shape[1:] in ((), (1,))
                     and dataset.dtype.kind in "biufc"
@@ -200,6 +221,10 @@ class HDF5DataGenerator(Sequence):
                 self._cache_remaining -= dataset.nbytes
             self._datasets[key] = dataset
         dataset = self._datasets[key]
+        if key in self._row_maps:
+            # h5py needs strictly increasing row numbers in the external file.
+            rows, restore = np.unique(self._row_maps[key][selection], return_inverse=True)
+            return dataset[rows][restore]
         values = dataset[selection]
         if isinstance(selection, slice):
             # Slicing silently truncates at EOF, unlike indexed reads.

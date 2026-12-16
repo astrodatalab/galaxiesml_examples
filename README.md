@@ -8,6 +8,47 @@ The dataset is publicly available on **Zenodo** with the DOI: **[10.5281/zenodo.
 
 - Redshift estimation - example of redshift estimation using photometry with a fully connected neural network and with images using a convolutional neural network (CNN).
 
+### Custom HDF5 inputs, spectra and targets
+
+Start by listing the dataset paths, shapes and dtypes in a split. This reads metadata only.
+
+```python
+from redshift_estimation.hdf5_fields import inspect_fields, JoinedField
+
+catalog = "/path/to/training.hdf5"
+for key, (shape, dtype) in inspect_fields(catalog).items():
+    print(key, shape, dtype)
+```
+
+Both loaders have a `from_fields` helper. By default it pairs `image` with `specz_redshift` in file order and disables image scaling and class encoding. Choose any aligned numeric input and target. For example, the morphology files include `g_cmodel_mag` and `g_half_light_radius`. Use the HDF5 path of your actual flux array for spectra. The `specz_redshift` column contains one redshift per galaxy.
+
+```python
+from torch.utils.data import DataLoader
+from redshift_estimation.pytorch.data_manage import HDF5ImageGenerator
+
+dataset = HDF5ImageGenerator.from_fields(catalog, target_key="g_half_light_radius")
+loader = DataLoader(dataset, batch_size=64, shuffle=True)
+images, radii = next(iter(loader))
+```
+
+For **row-aligned spectra** in the same file, use a dataset path such as `input_key="spectra/flux"`. An array of shape `(N, wavelengths)` yields one flux vector per galaxy. Pass the same key as `target_key` to predict spectra from images. Use fixed-length spectra for ordinary batching.
+
+For **spectra in another HDF5 file**, pass a `JoinedField` as the input or target. The primary catalog determines the sample order. Each primary ID must match exactly one external row. Extra external rows are allowed. Both ID columns must contain unique integers or strings. The loader reads the ID columns at setup and keeps a row map, then reads spectra by batch.
+
+```python
+from redshift_estimation.DataMakerPlus import HDF5DataGenerator
+
+flux = JoinedField("/path/to/spectra.h5", "flux", id_key="object_id")
+generator = HDF5DataGenerator.from_fields(
+    catalog, input_key=flux, target_key="specz_redshift", batch_size=64,
+)
+spectra, redshifts = generator[0]
+```
+
+Both helpers accept the same `JoinedField`. Set `source_id_key` for the primary ID column and `id_key` for the external one. Both default to `object_id`. Call `close()` on the dataset or generator when finished.
+
+The PyTorch `get_dataloaders(args)` helper also accepts `args.input_key` and `args.target_key` for both splits. Supply `train_path`, `validation_path` and `batch_size`. Image inputs with local scalar targets can use the CUDA pack. Spectral inputs, vector targets and external joins stream from HDF5. Choose a model that accepts your input shape and predicts your target shape. For non-redshift tasks, set `args.loss_fn` to a suitable PyTorch loss such as `torch.nn.L1Loss()` in the training helpers. This bypasses redshift clipping and uses the same loss for training and validation.
+
 ### PyTorch image loading
 
 The PyTorch helpers are in `redshift_estimation/pytorch`. In a PyTorch environment with NumPy, h5py, scikit-learn, and tqdm, the example below reads a five-band training batch. Run it from a script in the repository root. The main guard allows Windows to start DataLoader workers.

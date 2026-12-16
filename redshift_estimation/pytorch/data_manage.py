@@ -1,6 +1,7 @@
 import os
 import threading
 import weakref
+from contextlib import ExitStack
 from math import prod
 
 import h5py
@@ -8,6 +9,8 @@ import torch
 from torch.utils.data import Dataset
 import numpy as np
 from typing import Optional, Tuple, Union
+
+from ..hdf5_fields import JoinedField, open_field, select_fields
 
 
 _LABEL_CACHE_BYTES = 8 * 1024 * 1024
@@ -117,11 +120,17 @@ class HDF5ImageGenerator(Dataset):
     albumentations.
     """
 
+    @classmethod
+    def from_fields(cls, src, *, input_key="image", target_key="specz_redshift", **options):
+        """Stream numeric inputs and targets in source order, with no image or class transforms."""
+        defaults = dict(shuffle=False, scaler=False, labels_encoding=False)
+        return cls(src, X_key=input_key, y_key=target_key, validate_fields=True, **(defaults | options))
+
     def __init__(
         self,
         src: str,
-        X_key: str = "images",
-        y_key: str = "labels",
+        X_key: Union[str, JoinedField] = "images",
+        y_key: Union[str, JoinedField] = "labels",
         classes_key: Optional[str] = None,
         shuffle: bool = True,
         scaler: Union[str, bool] = "std",
@@ -132,6 +141,8 @@ class HDF5ImageGenerator(Dataset):
         smooth_factor: float = 0.1,
         augmenter: Union[bool, object] = False,
         mode: str = "train",
+        *,
+        validate_fields=False,
     ):
         # Define available modes
         available_modes = ['train', 'validation', 'test']
@@ -157,6 +168,7 @@ class HDF5ImageGenerator(Dataset):
         self.augmenter = augmenter
 
         self.src = src
+        self.validate_fields = validate_fields
         self.X_key = X_key
         self.y_key = y_key
         self.classes_key = classes_key
@@ -180,21 +192,29 @@ class HDF5ImageGenerator(Dataset):
             self.label_scaler = None
 
         self._file = None
+        self._files = None
         self._images = None
         self._labels = None
         self._pid = None
         self._cached_labels = None
-        with _reader_lock, h5py.File(self.src, "r") as file:
-            images = file[self.X_key]
-            self.dataset_length = images.shape[0]
+        with _reader_lock, h5py.File(self.src, "r") as file, ExitStack() as files:
+            self._row_maps = select_fields(file, X_key, y_key, validate=validate_fields)
+            images = open_field(file, X_key, files)
+            self.dataset_length = len(self._row_maps[X_key]) if X_key in self._row_maps else len(images)
             # Lookahead stages complete images and prepares float32 training tensors.
             self.image_row_bytes = None
             if not images.dtype.hasobject:
                 itemsize = max(images.dtype.itemsize, np.dtype(np.float32).itemsize)
                 self.image_row_bytes = prod(images.shape[1:]) * itemsize
-            labels = file.get(self.y_key)
+            labels = open_field(file, y_key, files) if y_key in self._row_maps else file.get(y_key)
+            if isinstance(labels, h5py.Dataset) and labels.shape[1:] not in ((), (1,)):
+                if self.labels_encoding or self.y_scaler:
+                    raise ValueError("Label encoding and scaling require scalar targets")
+                if self.image_row_bytes is not None:
+                    self.image_row_bytes += prod(labels.shape[1:]) * max(4, labels.dtype.itemsize)
             if (isinstance(labels, h5py.Dataset) and labels.shape and
-                    labels.dtype.kind in "biufc" and labels.nbytes <= _LABEL_CACHE_BYTES):
+                    y_key not in self._row_maps and labels.dtype.kind in "biufc"
+                    and labels.nbytes <= _LABEL_CACHE_BYTES):
                 self._cached_labels = labels[:]
 
         # Initialize indices
@@ -214,21 +234,26 @@ class HDF5ImageGenerator(Dataset):
 
     def __getstate__(self):
         # Spawned workers receive the indices and label cache, and open their own handles.
-        return dict(self.__dict__, _file=None, _images=None, _labels=None, _pid=None)
+        return dict(self.__dict__, _file=None, _files=None, _images=None, _labels=None, _pid=None)
 
     def warm_cache(self, indices=None, max_mib=None):
         """Warm this generator's physical image rows for the supplied logical indices."""
         from ..hdf5_cache import warm_image_cache
 
         rows = self._indices[np.asarray(indices)] if indices is not None and len(indices) else indices
+        if self.X_key in self._row_maps:
+            mapped = self._row_maps[self.X_key]
+            if rows is not None:
+                mapped = mapped[np.asarray(rows, dtype=np.intp)]
+            return warm_image_cache(self.X_key.path, self.X_key.key, rows=mapped, max_mib=max_mib)
         return warm_image_cache(self.src, self.X_key, rows=rows, max_mib=max_mib)
 
     def close(self):
         """Release this reader's HDF5 handles. A subsequent fetch opens them again."""
         with _reader_lock:
-            if self._file is not None:
-                self._file.close()
-            self._file = self._images = self._labels = self._pid = None
+            if self._files is not None:
+                self._files.close()
+            self._files = self._file = self._images = self._labels = self._pid = None
             _open_readers.pop(id(self), None)
 
     def _ensure_open(self):
@@ -236,13 +261,13 @@ class HDF5ImageGenerator(Dataset):
         if self._file is not None and self._pid == pid:
             return
         self.close()
-        file = h5py.File(self.src, "r")
-        try:
-            images = file[self.X_key]
-            labels = self._cached_labels if self._cached_labels is not None else file[self.y_key]
-        except BaseException:
-            file.close()
-            raise
+        with ExitStack() as files:
+            file = files.enter_context(h5py.File(self.src, "r"))
+            images = open_field(file, self.X_key, files)
+            labels = self._cached_labels
+            if labels is None:
+                labels = open_field(file, self.y_key, files)
+            self._files = files.pop_all()
         self._file, self._images, self._labels, self._pid = file, images, labels, pid
         _open_readers[id(self)] = self
 
@@ -262,11 +287,15 @@ class HDF5ImageGenerator(Dataset):
         actual_index = self._indices[index]
         with _reader_lock:
             self._ensure_open()
-            image = self._images[actual_index]
-            label = self._labels[actual_index]
-        if self._cached_labels is not None and isinstance(label, np.ndarray) and label.ndim > 1:
+            image = self._images[self._physical_rows(self.X_key, actual_index)]
+            label = self._labels[self._physical_rows(self.y_key, actual_index)]
+        if self._cached_labels is not None and isinstance(label, np.ndarray):
             label = label.copy()  # Returned tensors must not alias the label cache.
         return self._prepare_sample(image, label)
+
+    def _physical_rows(self, key, rows):
+        mapping = self._row_maps.get(key)
+        return rows if mapping is None else mapping[rows]
 
     def __getitems__(self, indices):
         """Fetch a DataLoader batch, applying each transform in the sampler's order."""
@@ -275,20 +304,24 @@ class HDF5ImageGenerator(Dataset):
         if len(indices) == 0:
             return []
         rows = self._indices[np.asarray(indices)]
-        order = np.argsort(rows, kind="stable")
+        image_rows = self._physical_rows(self.X_key, rows)
+        order = np.argsort(image_rows, kind="stable")
         with _reader_lock:
             self._ensure_open()
-            images = _read_rows(self._images, rows, order)
+            images = _read_rows(self._images, image_rows, order)
             if self._cached_labels is None:
-                labels = _read_rows(self._labels, rows, order)
+                label_rows = self._physical_rows(self.y_key, rows)
+                if label_rows is not image_rows:
+                    order = np.argsort(label_rows, kind="stable")
+                labels = _read_rows(self._labels, label_rows, order)
             else:
                 labels = self._cached_labels[rows]
         return [self._prepare_sample(image, label) for image, label in zip(images, labels)]
 
     def _prepare_sample(self, image, label):
-        # Ensure label is a scalar
-        if isinstance(label, (list, np.ndarray)):
-            label = label[0]  # Adjust based on your label structure
+        # Keep (N, 1) scalar columns and legacy (N, 1, K) targets compatible.
+        if isinstance(label, np.ndarray) and label.shape[:1] == (1,):
+            label = label[0]
 
         # Apply data augmentation if in 'train' mode and augmenter is provided
         if self.mode == 'train' and self.augmenter:
@@ -308,8 +341,8 @@ class HDF5ImageGenerator(Dataset):
             label = self.apply_label_scaling(label)
 
         # Convert image and label to PyTorch tensors
-        image = torch.from_numpy(image).float()
-        if image.dim() == 2:
+        image = torch.as_tensor(image, dtype=torch.float32)
+        if image.dim() == 2 and (not self.validate_fields or self.X_key in ("image", "images")):
             image = image.unsqueeze(0)
 
         if isinstance(label, np.ndarray):
@@ -425,8 +458,10 @@ class HDF5ImageGenerator(Dataset):
         if self.y_scaler and self.label_scaler is not None:
             labels = self._cached_labels
             if labels is None:
-                with _reader_lock, h5py.File(self.src, "r") as file:
-                    labels = np.array(file[self.y_key])
+                with _reader_lock, h5py.File(self.src, "r") as file, ExitStack() as files:
+                    labels = np.array(open_field(file, self.y_key, files))
+                    if self.y_key in self._row_maps:
+                        labels = labels[self._row_maps[self.y_key]]
             self.label_scaler.fit(labels.reshape(-1, 1))
 
     def inverse_transform_labels(self, scaled_label: float) -> float:

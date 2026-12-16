@@ -263,6 +263,8 @@ class PackedCUDADataLoader(DataLoader):
             base = base.dataset
         if not isinstance(base, HDF5ImageGenerator):
             raise TypeError("Packed image loading requires an HDF5ImageGenerator")
+        if base.X_key != "image" or base._row_maps:
+            raise ValueError("Packed loading requires the original image field and a local target")
         if base.scaler or base.y_scaler or base.labels_encoding or (base.augmenter and base.mode == "train"):
             raise ValueError("Packed image loading requires unscaled images and labels without training transforms")
         self.base = base
