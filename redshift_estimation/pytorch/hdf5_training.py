@@ -19,6 +19,7 @@ from .data_manage import HDF5ImageGenerator
 from .hdd_window import HDDWindowDataLoader
 
 GLOBAL_SEED = 42
+_REDSHIFT_KEYS = {1: "specz_redshift", 2: "lp_zPDF_CLASSIC", 3: "z_truth"}
 
 
 def set_seed(seed):
@@ -43,45 +44,32 @@ def get_dataset_name(dataset_number):
 
 def create_datasets(args, *, fraction=1.0, warm_cache=True):
     """Select the train and validation rows before warming the training working set."""
-    galaxiesml_training_path = f'/data/HSC/HSC_v6/step2A/{args.image_size}x{args.image_size}/5x{args.image_size}x{args.image_size}_training.hdf5'
-    galaxiesml_validation_path = f'/data/HSC/HSC_v6/step2A/{args.image_size}x{args.image_size}/5x{args.image_size}x{args.image_size}_validation.hdf5'
+    size = getattr(args, "image_size", 64)
+    galaxiesml_training_path = f'/data/HSC/HSC_v6/step2A/{size}x{size}/5x{size}x{size}_training.hdf5'
+    galaxiesml_validation_path = f'/data/HSC/HSC_v6/step2A/{size}x{size}/5x{size}x{size}_validation.hdf5'
 
-    transferz_training_path = f'/data3/HSC/HSC_COSMOS/v7/transferz_5x{args.image_size}x{args.image_size}_TRAINING.h5'
-    transferz_validation_path = f'/data3/HSC/HSC_COSMOS/v7/transferz_5x{args.image_size}x{args.image_size}_VALIDATION.h5'
+    transferz_training_path = f'/data3/HSC/HSC_COSMOS/v7/transferz_5x{size}x{size}_TRAINING.h5'
+    transferz_validation_path = f'/data3/HSC/HSC_COSMOS/v7/transferz_5x{size}x{size}_VALIDATION.h5'
 
-    combo_training_path = f'/data3/HSC/HSC_COSMOS/v7/combo_5x{args.image_size}x{args.image_size}_TRAINING.h5'
-    combo_validation_path = f'/data3/HSC/HSC_COSMOS/v7/combo_5x{args.image_size}x{args.image_size}_VALIDATION.h5'
+    combo_training_path = f'/data3/HSC/HSC_COSMOS/v7/combo_5x{size}x{size}_TRAINING.h5'
+    combo_validation_path = f'/data3/HSC/HSC_COSMOS/v7/combo_5x{size}x{size}_VALIDATION.h5'
 
     dataset_paths = {
-        1: (galaxiesml_training_path, galaxiesml_validation_path, "specz_redshift"),
-        2: (transferz_training_path, transferz_validation_path, "lp_zPDF_CLASSIC"),
-        3: (combo_training_path, combo_validation_path, "z_truth")
+        1: (galaxiesml_training_path, galaxiesml_validation_path),
+        2: (transferz_training_path, transferz_validation_path),
+        3: (combo_training_path, combo_validation_path)
     }
+    dataset = getattr(args, "dataset", 1)
     try:
-        training_dataset_path, validation_dataset_path, ground_truth = dataset_paths[args.dataset]
+        training_dataset_path, validation_dataset_path = dataset_paths[dataset]
     except KeyError:
         raise ValueError("Please enter 1, 2, or 3 for dataset.")
     training_dataset_path = getattr(args, "train_path", None) or training_dataset_path
-    train_dataset = HDF5ImageGenerator(
-        training_dataset_path,
-        X_key='image',
-        y_key=ground_truth,
-        scaler=False,
-        labels_encoding=False,
-        num_classes=None,
-        shuffle=True,
-        mode='train'
-    )
-    val_dataset = HDF5ImageGenerator(
-        getattr(args, "validation_path", None) or validation_dataset_path,
-        X_key='image',
-        y_key=ground_truth,
-        scaler=False,
-        labels_encoding=False,
-        num_classes=None,
-        shuffle=False,
-        mode='validation'
-    )
+    validation_dataset_path = getattr(args, "validation_path", None) or validation_dataset_path
+    fields = dict(input_key=getattr(args, "input_key", "image"),
+                  target_key=getattr(args, "target_key", _REDSHIFT_KEYS[dataset]))
+    train_dataset = HDF5ImageGenerator.from_fields(training_dataset_path, shuffle=True, **fields)
+    val_dataset = HDF5ImageGenerator.from_fields(validation_dataset_path, mode="validation", **fields)
     train = subsample_dataset(train_dataset, fraction, seed=GLOBAL_SEED)
     validation = subsample_dataset(val_dataset, fraction, seed=GLOBAL_SEED + 1)
     if warm_cache and getattr(args, "warm_hdd_cache", False):
@@ -123,7 +111,7 @@ def _packed_cuda_loaders(args, datasets):
     decode_stream = None
     for split, dataset in enumerate(datasets):
         base = dataset.dataset if isinstance(dataset, torch.utils.data.Subset) else dataset
-        if not len(dataset) or not supports_packing(base.src):
+        if not len(dataset) or base.X_key != "image" or base._row_maps or not supports_packing(base.src):
             continue
         with h5py.File(base.src, "r") as file:
             label = file[base.y_key]
@@ -178,7 +166,8 @@ def get_dataloaders(args):
     if context is not None:
         loader_options["multiprocessing_context"] = context
 
-    train_dataset, val_dataset = create_datasets(args, fraction=args.data_fraction, warm_cache=False)
+    train_dataset, val_dataset = create_datasets(args, fraction=getattr(args, "data_fraction", 1.0),
+                                                warm_cache=False)
     train_loader, val_loader = _packed_cuda_loaders(args, (train_dataset, val_dataset))
 
     if train_loader is None:
@@ -236,18 +225,42 @@ def _move_images(images, device, channels_last):
     return images.to(device, non_blocking=True)
 
 
+def _custom_loss(args, loader):
+    loss_fn = getattr(args, "loss_fn", None)
+    if loss_fn is not None:
+        return loss_fn
+    dataset = getattr(loader, "dataset", None)
+    while isinstance(dataset, torch.utils.data.Subset):
+        dataset = dataset.dataset
+    key = getattr(args, "target_key", None)
+    if isinstance(dataset, HDF5ImageGenerator) and dataset.validate_fields:
+        key = dataset.y_key
+    if key is not None and key not in _REDSHIFT_KEYS.values():
+        raise ValueError(f"Set args.loss_fn for target {key!r} to avoid redshift clipping and loss")
+    return None
+
+
+def _batch_loss(outputs, labels, loss_fn, *, training):
+    if outputs.ndim == labels.ndim + 1 and outputs.shape[1] == 1:
+        outputs = outputs.squeeze(1)
+    if loss_fn is not None:
+        return loss_fn(outputs, labels)
+    if training:
+        labels = torch.clamp(labels, 0, 4)
+    return calculate_loss(labels, outputs)
+
+
 def train_one_epoch(model, loader, optimizer, args, epoch):
+    loss_fn = _custom_loss(args, loader)
     model.train()
     device = args.device
     channels_last = _cuda_option(args, "channels_last")
     total_loss = _loss_total(device)
     for images, labels in tqdm(loader):
         images = _move_images(images, device, channels_last)
-        labels = torch.clamp(labels.to(device, non_blocking=True), 0, 4)
+        labels = labels.to(device, non_blocking=True)
         optimizer.zero_grad()
-        outputs = model(images)
-        outputs = outputs.squeeze(1)
-        loss = calculate_loss(labels, outputs)
+        loss = _batch_loss(model(images), labels, loss_fn, training=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
         optimizer.step()
@@ -259,6 +272,7 @@ def train_one_epoch(model, loader, optimizer, args, epoch):
 
 
 def validate(model, loader, args, epoch):
+    loss_fn = _custom_loss(args, loader)
     model.eval()
     device = args.device
     channels_last = _cuda_option(args, "channels_last")
@@ -267,9 +281,7 @@ def validate(model, loader, args, epoch):
         for images, labels in tqdm(loader, desc="Validation"):
             images = _move_images(images, device, channels_last)
             labels = labels.to(device, non_blocking=True)
-            outputs = model(images)
-            outputs = outputs.squeeze(1)
-            loss = calculate_loss(labels, outputs)
+            loss = _batch_loss(model(images), labels, loss_fn, training=False)
             total_loss.add_(loss.to(total_loss.device))
     avg_loss = total_loss.item() / len(loader)
     logging.info(f"Epoch {epoch+1} - Average Validation Loss: {avg_loss:.4f}")
